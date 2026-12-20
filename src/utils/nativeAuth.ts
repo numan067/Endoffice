@@ -22,6 +22,13 @@ interface EndofficeNativeBridge {
   readIncomingFileChunk?: (id: string, offset: number, length: number) => string;
   clearIncomingFile?: (id: string) => void;
   setSystemBarsColor?: (hex: string, lightIcons: boolean) => void;
+  beginWriteUri?: (uriString: string) => string;
+  appendWriteUriChunk?: (token: string, base64Chunk: string) => boolean;
+  commitWriteUri?: (token: string) => boolean;
+  cancelWriteUri?: (token: string) => void;
+  beginTempSaveFile?: () => string;
+  appendTempSaveChunk?: (tempId: string, base64Chunk: string) => boolean;
+  launchCreateDocument?: (fileName: string, mimeType: string, tempId: string) => boolean;
 }
 
 declare global {
@@ -33,6 +40,7 @@ declare global {
     };
     __onEndofficeAuthCallback?: (rawUrl: string) => void;
     __onEndofficeIncomingFile?: () => void;
+    __onEndofficeBackPressed?: () => boolean;
   }
 }
 
@@ -281,13 +289,21 @@ interface IncomingNativeFileMeta {
   name: string;
   mime: string;
   size: number;
+  sourceUri?: string;
+  canWrite?: boolean;
+}
+
+export interface IncomingNativeFileResult {
+  file: File;
+  sourceUri?: string;
+  canWriteOriginal: boolean;
 }
 
 /**
  * Reads a file passed via Android "Şununla aç" (ACTION_VIEW) or "Paylaş" (ACTION_SEND)
  * in safe 256 KB Base64 chunks so large PDFs/Presentations never crash the WebView.
  */
-export async function consumePendingNativeFile(): Promise<File | null> {
+export async function consumePendingNativeFile(): Promise<IncomingNativeFileResult | null> {
   const bridge = window.EndofficeNative;
   if (!bridge?.consumePendingIncomingFile || !bridge.readIncomingFileChunk) {
     return null;
@@ -338,5 +354,9 @@ export async function consumePendingNativeFile(): Promise<File | null> {
 
   if (parts.length === 0) return null;
   const safeName = meta.name?.trim() || 'Acilan_Dosya';
-  return new File(parts, safeName, { type: meta.mime || 'application/octet-stream' });
+  return {
+    file: new File(parts, safeName, { type: meta.mime || 'application/octet-stream' }),
+    sourceUri: meta.sourceUri && meta.sourceUri.trim() ? meta.sourceUri.trim() : undefined,
+    canWriteOriginal: Boolean(meta.canWrite),
+  };
 }

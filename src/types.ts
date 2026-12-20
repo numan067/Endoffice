@@ -131,6 +131,9 @@ export interface OfficeFile {
   title: string;
   type: FileType;
   ext?: string;
+  originalName?: string;
+  sourceUri?: string;
+  canWriteOriginal?: boolean;
   category?: OfficeCategory;
   updatedAt: string;
   doc?: DocData;

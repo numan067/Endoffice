@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import {
   clearWebHandoffState,
   completeWebHandoffRedirect,
   getAuthErrorMessage,
   runWebHandoffSignIn,
 } from '../utils/nativeAuth';
+
+const FIREBASE_AUTH_SETTINGS_URL =
+  'https://console.firebase.google.com/project/gen-lang-client-0743859745/authentication/settings';
 
 interface WebAuthHandoffProps {
   state: string;
@@ -15,6 +18,12 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
   const [loading, setLoading] = useState(false);
   const [deepLink, setDeepLink] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
+
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'numan067.github.io';
+  const isUnauthorizedDomain = Boolean(
+    error && (error.includes('Authorized domains') || error.includes('numan067.github.io')),
+  );
 
   useEffect(() => {
     let active = true;
@@ -46,6 +55,16 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
       setError(getAuthErrorMessage(err));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleCopyDomain = async () => {
+    try {
+      await navigator.clipboard.writeText(currentHost);
+      setCopiedDomain(true);
+      window.setTimeout(() => setCopiedDomain(false), 2200);
+    } catch {
+      setCopiedDomain(false);
     }
   };
 
@@ -114,7 +133,7 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
           type="button"
           onClick={() => {
             clearWebHandoffState();
-            window.location.replace('/');
+            window.location.replace(window.location.pathname || './');
           }}
           className="mt-4 text-xs text-slate-500 hover:text-slate-300 cursor-pointer"
         >
@@ -122,9 +141,42 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
         </button>
 
         {error && (
-          <p className="mt-4 rounded-xl bg-red-950/60 px-3 py-2 text-xs text-red-300">
-            {error}
-          </p>
+          <div className="mt-4 rounded-2xl border border-red-900/60 bg-red-950/50 p-3.5 text-left">
+            <p className="text-xs leading-relaxed text-red-200">{error}</p>
+            {isUnauthorizedDomain && (
+              <div className="mt-3 space-y-2">
+                <p className="text-[11px] leading-relaxed text-slate-300">
+                  Google güvenliği nedeniyle bu tek seferlik ücretsiz ayar Firebase hesabınızda
+                  yapılmalıdır (kart gerekmez):
+                </p>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 truncate rounded-lg bg-black/40 px-2.5 py-2 font-mono text-[11px] text-white">
+                    {currentHost}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDomain()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-white/10 px-2.5 text-[11px] font-medium text-white hover:bg-white/20 cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    {copiedDomain ? 'Kopyalandı' : 'Kopyala'}
+                  </button>
+                </div>
+                <a
+                  href={FIREBASE_AUTH_SETTINGS_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl bg-white/10 px-3 text-xs font-semibold text-white hover:bg-white/20"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Firebase Ayarlarını Aç (Ücretsiz)
+                </a>
+                <p className="text-[11px] text-slate-400">
+                  Açılan sayfada: Authorized domains → Add domain → <strong>{currentHost}</strong> → Add
+                </p>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>

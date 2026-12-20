@@ -264,6 +264,7 @@ jobs:
           cat > android/app/src/main/java/com/endoffice/app/MainActivity.java << 'JAVAEOF'
           package com.endoffice.app;
 
+          import android.app.Activity;
           import android.content.Intent;
           import android.database.Cursor;
           import android.graphics.Color;
@@ -276,6 +277,7 @@ jobs:
           import android.view.Window;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
+          import androidx.activity.OnBackPressedCallback;
           import androidx.core.graphics.Insets;
           import androidx.core.view.ViewCompat;
           import androidx.core.view.WindowCompat;
@@ -283,17 +285,23 @@ jobs:
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
           import java.io.File;
+          import java.io.FileInputStream;
           import java.io.FileOutputStream;
           import java.io.InputStream;
+          import java.io.OutputStream;
           import java.io.RandomAccessFile;
           import java.util.UUID;
           import java.util.concurrent.ConcurrentHashMap;
           import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
+              private static final int REQ_CREATE_DOCUMENT = 4207;
               private static String pendingAuthUrl = null;
               private static String pendingIncomingId = null;
+              private static String pendingSaveTempId = null;
               private static final ConcurrentHashMap<String, IncomingFileRecord> incomingFiles = new ConcurrentHashMap<>();
+              private static final ConcurrentHashMap<String, WriteSession> writeSessions = new ConcurrentHashMap<>();
+              private static final ConcurrentHashMap<String, File> tempSaveFiles = new ConcurrentHashMap<>();
 
               private static class IncomingFileRecord {
                   final String id;
@@ -301,13 +309,27 @@ jobs:
                   final String mime;
                   final long size;
                   final File file;
+                  final String sourceUri;
+                  final boolean canWrite;
 
-                  IncomingFileRecord(String id, String name, String mime, long size, File file) {
+                  IncomingFileRecord(String id, String name, String mime, long size, File file, String sourceUri, boolean canWrite) {
                       this.id = id;
                       this.name = name;
                       this.mime = mime;
                       this.size = size;
                       this.file = file;
+                      this.sourceUri = sourceUri;
+                      this.canWrite = canWrite;
+                  }
+              }
+
+              private static class WriteSession {
+                  final String uriString;
+                  final File tempFile;
+
+                  WriteSession(String uriString, File tempFile) {
+                      this.uriString = uriString;
+                      this.tempFile = tempFile;
                   }
               }
 
@@ -347,6 +369,8 @@ jobs:
                           obj.put("name", rec.name);
                           obj.put("mime", rec.mime);
                           obj.put("size", rec.size);
+                          obj.put("sourceUri", rec.sourceUri == null ? "" : rec.sourceUri);
+                          obj.put("canWrite", rec.canWrite);
                           return obj.toString();
                       } catch (Exception ignored) {
                           return "";
@@ -383,9 +407,124 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  public String beginWriteUri(String uriString) {
+                      if (uriString == null || uriString.trim().isEmpty()) return "";
+                      String token = UUID.randomUUID().toString().replace("-", "");
+                      File tmp = new File(getCacheDir(), "write_" + token);
+                      writeSessions.put(token, new WriteSession(uriString.trim(), tmp));
+                      return token;
+                  }
+
+                  @JavascriptInterface
+                  public boolean appendWriteUriChunk(String token, String base64Chunk) {
+                      if (token == null || base64Chunk == null) return false;
+                      WriteSession s = writeSessions.get(token);
+                      if (s == null) return false;
+                      try (FileOutputStream out = new FileOutputStream(s.tempFile, true)) {
+                          byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                          out.write(bytes);
+                          out.flush();
+                          return true;
+                      } catch (Exception ignored) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean commitWriteUri(String token) {
+                      if (token == null) return false;
+                      WriteSession s = writeSessions.remove(token);
+                      if (s == null || !s.tempFile.exists()) return false;
+                      boolean ok = false;
+                      try {
+                          Uri uri = Uri.parse(s.uriString);
+                          ok = copyFileToUri(s.tempFile, uri);
+                      } catch (Exception ignored) {
+                          ok = false;
+                      } finally {
+                          //noinspection ResultOfMethodCallIgnored
+                          s.tempFile.delete();
+                      }
+                      return ok;
+                  }
+
+                  @JavascriptInterface
+                  public void cancelWriteUri(String token) {
+                      if (token == null) return;
+                      WriteSession s = writeSessions.remove(token);
+                      if (s != null && s.tempFile.exists()) {
+                          //noinspection ResultOfMethodCallIgnored
+                          s.tempFile.delete();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String beginTempSaveFile() {
+                      String id = UUID.randomUUID().toString().replace("-", "");
+                      File tmp = new File(getCacheDir(), "saveas_" + id);
+                      tempSaveFiles.put(id, tmp);
+                      return id;
+                  }
+
+                  @JavascriptInterface
+                  public boolean appendTempSaveChunk(String tempId, String base64Chunk) {
+                      if (tempId == null || base64Chunk == null) return false;
+                      File f = tempSaveFiles.get(tempId);
+                      if (f == null) return false;
+                      try (FileOutputStream out = new FileOutputStream(f, true)) {
+                          byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                          out.write(bytes);
+                          out.flush();
+                          return true;
+                      } catch (Exception ignored) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean launchCreateDocument(String fileName, String mimeType, String tempId) {
+                      if (tempId == null || !tempSaveFiles.containsKey(tempId)) return false;
+                      pendingSaveTempId = tempId;
+                      final String safeName = (fileName == null || fileName.trim().isEmpty()) ? "ENDoffice_Dosya" : fileName.trim();
+                      final String safeMime = (mimeType == null || mimeType.trim().isEmpty()) ? "*/*" : mimeType.trim();
+                      runOnUiThread(() -> {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              intent.setType(safeMime);
+                              intent.putExtra(Intent.EXTRA_TITLE, safeName);
+                              //noinspection deprecation
+                              startActivityForResult(intent, REQ_CREATE_DOCUMENT);
+                          } catch (Exception ignored) {
+                          }
+                      });
+                      return true;
+                  }
+
+                  @JavascriptInterface
                   public void setSystemBarsColor(String hex, boolean lightIcons) {
                       runOnUiThread(() -> applyBarColors(hex, lightIcons));
                   }
+              }
+
+              private boolean copyFileToUri(File source, Uri targetUri) {
+                  String[] modes = new String[] { "wt", "rwt", "w" };
+                  for (String mode : modes) {
+                      try (OutputStream out = getContentResolver().openOutputStream(targetUri, mode);
+                           InputStream in = new FileInputStream(source)) {
+                          if (out == null) continue;
+                          byte[] buf = new byte[16384];
+                          int n;
+                          while ((n = in.read(buf)) != -1) {
+                              out.write(buf, 0, n);
+                          }
+                          out.flush();
+                          return true;
+                      } catch (Exception ignored) {
+                          // Try next mode
+                      }
+                  }
+                  return false;
               }
 
               private void applyBarColors(String hex, boolean lightIcons) {
@@ -429,8 +568,18 @@ jobs:
                   return name;
               }
 
-              private void stageIncomingUri(Uri uri, String fallbackMime) {
+              private void stageIncomingUri(Uri uri, String fallbackMime, int intentFlags) {
                   if (uri == null) return;
+                  boolean canWrite = (intentFlags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0;
+                  try {
+                      int persistFlags = intentFlags & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                      if (persistFlags != 0) {
+                          getContentResolver().takePersistableUriPermission(uri, persistFlags);
+                      }
+                  } catch (Exception ignored) {
+                      // Provider may grant transient write permission only
+                  }
+
                   String id = UUID.randomUUID().toString().replace("-", "");
                   String name = resolveFileName(uri);
                   String mime = getContentResolver().getType(uri);
@@ -465,7 +614,7 @@ jobs:
                       return;
                   }
 
-                  incomingFiles.put(id, new IncomingFileRecord(id, name, mime, total, target));
+                  incomingFiles.put(id, new IncomingFileRecord(id, name, mime, total, target, uri.toString(), canWrite));
                   pendingIncomingId = id;
                   dispatchIncomingFileToWebView();
               }
@@ -475,6 +624,7 @@ jobs:
                   if (intent == null) return;
                   String action = intent.getAction();
                   Uri data = intent.getData();
+                  int flags = intent.getFlags();
 
                   if (data != null && "endoffice".equals(data.getScheme()) && "auth".equals(data.getHost())) {
                       final String rawUrl = data.toString();
@@ -486,7 +636,7 @@ jobs:
                   if (Intent.ACTION_VIEW.equals(action) && data != null) {
                       String scheme = data.getScheme();
                       if ("content".equals(scheme) || "file".equals(scheme)) {
-                          stageIncomingUri(data, intent.getType());
+                          stageIncomingUri(data, intent.getType(), flags);
                       }
                       return;
                   }
@@ -499,7 +649,7 @@ jobs:
                           streamUri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
                       }
                       if (streamUri != null) {
-                          stageIncomingUri(streamUri, intent.getType());
+                          stageIncomingUri(streamUri, intent.getType(), flags);
                       }
                   }
               }
@@ -525,6 +675,25 @@ jobs:
                           null
                       );
                   });
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_CREATE_DOCUMENT) {
+                      String tempId = pendingSaveTempId;
+                      pendingSaveTempId = null;
+                      if (tempId != null) {
+                          File tmp = tempSaveFiles.remove(tempId);
+                          if (tmp != null) {
+                              if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                                  copyFileToUri(tmp, data.getData());
+                              }
+                              //noinspection ResultOfMethodCallIgnored
+                              tmp.delete();
+                          }
+                      }
+                  }
               }
 
               @Override
@@ -554,6 +723,27 @@ jobs:
                       wv.setOverScrollMode(View.OVER_SCROLL_NEVER);
                       wv.addJavascriptInterface(new EndofficeNativeBridge(), "EndofficeNative");
                   }
+
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          if (getBridge() != null && getBridge().getWebView() != null) {
+                              getBridge().getWebView().evaluateJavascript(
+                                  "(function(){ return (typeof window.__onEndofficeBackPressed === 'function') ? !!window.__onEndofficeBackPressed() : false; })()",
+                                  value -> {
+                                      if (!"true".equals(value)) {
+                                          setEnabled(false);
+                                          getOnBackPressedDispatcher().onBackPressed();
+                                          setEnabled(true);
+                                      }
+                                  }
+                              );
+                          } else {
+                              setEnabled(false);
+                              getOnBackPressedDispatcher().onBackPressed();
+                          }
+                      }
+                  });
 
                   handleIncomingIntent(getIntent());
               }

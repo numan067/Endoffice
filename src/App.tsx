@@ -31,6 +31,7 @@ import {
   saveTheme,
 } from './utils/storage';
 import { deleteBlob } from './utils/blobStore';
+import { deleteFileHandle } from './utils/fileHandleStore';
 import { importAnyOfficeFile } from './utils/officeParsers';
 import { exportCompressedBackup, importCompressedBackup } from './utils/compression';
 import { formatBytes } from './utils/officeFormats';
@@ -49,7 +50,7 @@ import { DocEditor } from './components/DocEditor';
 import { SheetEditor } from './components/SheetEditor';
 import { SlideEditor } from './components/SlideEditor';
 import { NoteEditor } from './components/NoteEditor';
-import { PdfViewer } from './components/PdfViewer';
+import { EditorImperativeHandle, PdfViewer } from './components/PdfViewer';
 import { UniversalInspector } from './components/UniversalInspector';
 import { FormatsDirectory } from './components/FormatsDirectory';
 import { ProfileView } from './components/ProfileView';
@@ -60,6 +61,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { AccountMenu } from './components/AccountMenu';
 import { UpdateBanner } from './components/UpdateBanner';
 import { AdminReleaseModal } from './components/AdminReleaseModal';
+import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 import {
   AppReleaseInfo,
@@ -155,6 +157,22 @@ export const App: React.FC = () => {
   const [firebaseRelease, setFirebaseRelease] = useState<AppReleaseInfo | null>(null);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
+
+  // Unsaved changes guard state
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [unsavedModalOpen, setUnsavedModalOpen] = useState(false);
+  const [modalSaving, setModalSaving] = useState(false);
+  const editorRef = useRef<EditorImperativeHandle | null>(null);
+  const pendingExitActionRef = useRef<(() => void) | null>(null);
+  const editorDirtyRef = useRef(false);
+  const activeFileIdRef = useRef<string | null>(null);
+  const activeModuleRef = useRef<AppModule>('home');
+  const filesRef = useRef<OfficeFile[]>(files);
+
+  editorDirtyRef.current = editorDirty;
+  activeFileIdRef.current = activeFileId;
+  activeModuleRef.current = activeModule;
+  filesRef.current = files;
 
   const {
     needRefresh: [swNeedRefresh, setSwNeedRefresh],
@@ -256,7 +274,10 @@ export const App: React.FC = () => {
       try {
         const incoming = await consumePendingNativeFile();
         if (incoming) {
-          await handleImportFile(incoming);
+          await handleImportFile(incoming.file, {
+            sourceUri: incoming.sourceUri,
+            canWriteOriginal: incoming.canWriteOriginal,
+          });
         }
       } catch {
         notify('Dışarıdan gelen dosya açılamadı.', 'error');
@@ -267,6 +288,62 @@ export const App: React.FC = () => {
       void processIncomingFile();
     };
     void processIncomingFile();
+
+    // Android hardware/gesture Back button bridge
+    window.__onEndofficeBackPressed = () => {
+      if (sheetOpen) {
+        setSheetOpen(false);
+        return true;
+      }
+      if (unsavedModalOpen) {
+        setUnsavedModalOpen(false);
+        pendingExitActionRef.current = null;
+        return true;
+      }
+      if (activeFileIdRef.current) {
+        const isDirtyNow = editorDirtyRef.current || Boolean(editorRef.current?.isDirty());
+        if (isDirtyNow) {
+          pendingExitActionRef.current = () => {
+            setEditorDirty(false);
+            setActiveFileId(null);
+            setActiveModule('home');
+          };
+          setUnsavedModalOpen(true);
+          return true;
+        }
+        setActiveFileId(null);
+        setActiveModule('home');
+        return true;
+      }
+      if (activeModuleRef.current !== 'home') {
+        setActiveModule('home');
+        return true;
+      }
+      return false;
+    };
+
+    // Browser beforeunload warning when there are unsaved changes
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (editorDirtyRef.current || editorRef.current?.isDirty()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    // Browser popstate back button guard while editing
+    const handlePopState = () => {
+      if (activeFileIdRef.current && (editorDirtyRef.current || editorRef.current?.isDirty())) {
+        window.history.pushState({ endofficeEditor: true }, '');
+        pendingExitActionRef.current = () => {
+          setEditorDirty(false);
+          setActiveFileId(null);
+          setActiveModule('home');
+        };
+        setUnsavedModalOpen(true);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
 
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
@@ -285,13 +362,16 @@ export const App: React.FC = () => {
 
     return () => {
       unsubscribe();
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('popstate', handlePopState);
       delete window.__onEndofficeAuthCallback;
       delete window.__onEndofficeIncomingFile;
+      delete window.__onEndofficeBackPressed;
       for (const timer of syncTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
     };
-  }, [handoffState]);
+  }, [handoffState, sheetOpen, unsavedModalOpen]);
 
   useEffect(() => {
     if (handoffState) return;
@@ -443,7 +523,48 @@ export const App: React.FC = () => {
     }
 
     setActiveFileId(id);
+    setEditorDirty(false);
     setActiveModule(TYPE_TO_MODULE[target.type]);
+    window.history.pushState({ endofficeEditor: true }, '');
+  };
+
+  const requestExitEditor = (afterExit: () => void) => {
+    const isDirtyNow = editorDirtyRef.current || Boolean(editorRef.current?.isDirty());
+    if (isDirtyNow) {
+      pendingExitActionRef.current = () => {
+        setEditorDirty(false);
+        afterExit();
+      };
+      setUnsavedModalOpen(true);
+      return;
+    }
+    setEditorDirty(false);
+    afterExit();
+  };
+
+  const handleModalSaveAndExit = async () => {
+    setModalSaving(true);
+    try {
+      const ok = editorRef.current ? await editorRef.current.save() : true;
+      if (ok) {
+        setUnsavedModalOpen(false);
+        setEditorDirty(false);
+        const fn = pendingExitActionRef.current;
+        pendingExitActionRef.current = null;
+        fn?.();
+      }
+    } finally {
+      setModalSaving(false);
+    }
+  };
+
+  const handleModalDiscardAndExit = () => {
+    editorRef.current?.discard();
+    setUnsavedModalOpen(false);
+    setEditorDirty(false);
+    const fn = pendingExitActionRef.current;
+    pendingExitActionRef.current = null;
+    fn?.();
   };
 
   const handleCreateFile = (type: 'doc' | 'sheet' | 'slide' | 'note') => {
@@ -481,24 +602,32 @@ export const App: React.FC = () => {
   };
 
   const handleNavClick = (mod: AppModule, nextFilter: 'all' | FileType = 'all') => {
-    if (mod === 'home' || mod === 'files' || mod === 'formats' || mod === 'profile') {
-      setActiveModule(mod);
-      setActiveFileId(null);
-      if (mod === 'files') setFilesFilter(nextFilter);
+    const performNav = () => {
+      if (mod === 'home' || mod === 'files' || mod === 'formats' || mod === 'profile') {
+        setActiveModule(mod);
+        setActiveFileId(null);
+        if (mod === 'files') setFilesFilter(nextFilter);
+        return;
+      }
+      if (mod === 'pdf' || mod === 'viewer') return;
+
+      const type = MODULE_TO_TYPE[mod];
+      const existing = [...files]
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+        .find((f) => f.type === type);
+      if (existing) {
+        setActiveFileId(existing.id);
+        setActiveModule(mod);
+      } else {
+        handleCreateFile(type);
+      }
+    };
+
+    if (activeFileId && mod !== activeModule) {
+      requestExitEditor(performNav);
       return;
     }
-    if (mod === 'pdf' || mod === 'viewer') return;
-
-    const type = MODULE_TO_TYPE[mod];
-    const existing = [...files]
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-      .find((f) => f.type === type);
-    if (existing) {
-      setActiveFileId(existing.id);
-      setActiveModule(mod);
-    } else {
-      handleCreateFile(type);
-    }
+    performNav();
   };
 
   const handleUpdateFile = (updated: OfficeFile) => {
@@ -539,6 +668,7 @@ export const App: React.FC = () => {
     const target = files.find((f) => f.id === id);
     if (target?.pdf?.blobKey) void deleteBlob(target.pdf.blobKey);
     if (target?.office?.blobKey) void deleteBlob(target.office.blobKey);
+    void deleteFileHandle(id);
     setFiles((prev) => prev.filter((f) => f.id !== id));
     if (activeFileId === id) {
       setActiveFileId(null);
@@ -552,7 +682,10 @@ export const App: React.FC = () => {
     notify('Dosya silindi.');
   };
 
-  const handleImportFile = async (rawFile: File) => {
+  const handleImportFile = async (
+    rawFile: File,
+    nativeMeta?: { sourceUri?: string; canWriteOriginal?: boolean },
+  ) => {
     setImporting(true);
     try {
       if (rawFile.name.toLowerCase().endsWith('.endz')) {
@@ -565,11 +698,30 @@ export const App: React.FC = () => {
         return;
       }
       const parsed = await importAnyOfficeFile(rawFile);
-      setFiles((prev) => [parsed, ...prev]);
-      setActiveFileId(parsed.id);
-      setActiveModule(TYPE_TO_MODULE[parsed.type]);
+      const existingByUri = nativeMeta?.sourceUri
+        ? filesRef.current.find((f) => f.sourceUri === nativeMeta.sourceUri)
+        : undefined;
+
+      const finalFile: OfficeFile = {
+        ...parsed,
+        id: existingByUri ? existingByUri.id : parsed.id,
+        originalName: rawFile.name,
+        sourceUri: nativeMeta?.sourceUri ?? existingByUri?.sourceUri,
+        canWriteOriginal: nativeMeta?.canWriteOriginal ?? existingByUri?.canWriteOriginal,
+      };
+
+      setFiles((prev) => {
+        if (existingByUri) {
+          return [finalFile, ...prev.filter((p) => p.id !== existingByUri.id)];
+        }
+        return [finalFile, ...prev];
+      });
+      setActiveFileId(finalFile.id);
+      setEditorDirty(false);
+      setActiveModule(TYPE_TO_MODULE[finalFile.type]);
+      window.history.pushState({ endofficeEditor: true }, '');
       if (user) {
-        scheduleCloudSave(parsed, Boolean(parsed.pdf?.blobKey || parsed.office?.blobKey));
+        scheduleCloudSave(finalFile, Boolean(finalFile.pdf?.blobKey || finalFile.office?.blobKey));
       }
       notify(`${rawFile.name} açıldı.`, 'success');
     } catch {
@@ -810,12 +962,17 @@ export const App: React.FC = () => {
             onChange={handleUpdateFile}
             onBack={() => handleNavClick('home')}
             onNotify={notify}
+            onDirtyChange={setEditorDirty}
+            editorRef={editorRef}
           />
         ) : activeFile.type === 'office' ? (
           <UniversalInspector
             file={activeFile}
+            onChange={handleUpdateFile}
             onBack={() => handleNavClick('home')}
             onNotify={notify}
+            onDirtyChange={setEditorDirty}
+            editorRef={editorRef}
           />
         ) : activeFile.type === 'doc' ? (
           <DocEditor
@@ -823,6 +980,8 @@ export const App: React.FC = () => {
             onChange={handleUpdateFile}
             onBack={() => handleNavClick('home')}
             onNotify={notify}
+            onDirtyChange={setEditorDirty}
+            editorRef={editorRef}
           />
         ) : activeFile.type === 'sheet' ? (
           <SheetEditor
@@ -830,18 +989,26 @@ export const App: React.FC = () => {
             onChange={handleUpdateFile}
             onBack={() => handleNavClick('home')}
             onNotify={notify}
+            onDirtyChange={setEditorDirty}
+            editorRef={editorRef}
           />
         ) : activeFile.type === 'slide' ? (
           <SlideEditor
             file={activeFile}
             onChange={handleUpdateFile}
             onBack={() => handleNavClick('home')}
+            onNotify={notify}
+            onDirtyChange={setEditorDirty}
+            editorRef={editorRef}
           />
         ) : (
           <NoteEditor
             file={activeFile}
             onChange={handleUpdateFile}
             onBack={() => handleNavClick('home')}
+            onNotify={notify}
+            onDirtyChange={setEditorDirty}
+            editorRef={editorRef}
           />
         )}
       </main>
@@ -958,6 +1125,18 @@ export const App: React.FC = () => {
         currentRelease={latestRelease}
         onClose={() => setAdminModalOpen(false)}
         onPublished={(ver) => notify(`v${ver} güncellemesi tüm kullanıcılara gönderildi.`, 'success')}
+      />
+
+      <UnsavedChangesModal
+        open={unsavedModalOpen}
+        fileName={activeFile?.originalName || activeFile?.title || 'Dosya'}
+        saving={modalSaving}
+        onSaveAndExit={() => void handleModalSaveAndExit()}
+        onDiscardAndExit={handleModalDiscardAndExit}
+        onCancel={() => {
+          setUnsavedModalOpen(false);
+          pendingExitActionRef.current = null;
+        }}
       />
 
       {/* Toast Notification */}
