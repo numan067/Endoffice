@@ -9,6 +9,8 @@ import {
 import { auth, googleProvider } from '../firebase';
 
 const AUTH_STATE_KEY = 'endoffice_auth_state_v1';
+const HANDOFF_STATE_KEY = 'endoffice_handoff_state_v1';
+
 export const LIVE_WEB_URL =
   'https://ais-pre-bi5jx7kmxtwonhumetbw4h-765772929105.europe-west1.run.app';
 export const APK_DOWNLOAD_URL =
@@ -17,6 +19,9 @@ export const APK_DOWNLOAD_URL =
 interface EndofficeNativeBridge {
   openExternalUrl?: (url: string) => void;
   consumePendingAuthCallback?: () => string;
+  consumePendingIncomingFile?: () => string;
+  readIncomingFileChunk?: (id: string, offset: number, length: number) => string;
+  clearIncomingFile?: (id: string) => void;
   setSystemBarsColor?: (hex: string, lightIcons: boolean) => void;
 }
 
@@ -28,6 +33,7 @@ declare global {
       getPlatform?: () => string;
     };
     __onEndofficeAuthCallback?: (rawUrl: string) => void;
+    __onEndofficeIncomingFile?: () => void;
   }
 }
 
@@ -73,7 +79,7 @@ export function getAuthErrorMessage(err: unknown): string {
     return 'Google giriş penceresi kapatıldı.';
   }
   if (code === 'auth/popup-blocked') {
-    return 'Açılır pencere engellendi. Yönlendirme ile tekrar deneniyor...';
+    return 'Açılır pencere engellendi. Yönlendirme ile devam ediliyor...';
   }
   if (code === 'auth/network-request-failed') {
     return 'İnternet bağlantısı yok. Bağlantınızı kontrol edin.';
@@ -94,9 +100,6 @@ export function getAuthErrorMessage(err: unknown): string {
 
 /**
  * Initiates Google sign-in properly for BOTH browsers/PWAs AND Capacitor Android APK.
- * In Android APK WebView, Google blocks embedded OAuth (disallowed_useragent), so we
- * open the real system Chrome browser to run Firebase Google Sign-In and hand back
- * the verified Google credential via the `endoffice://auth` deep link.
  */
 export async function startGoogleSignIn(): Promise<{
   user: User | null;
@@ -144,8 +147,7 @@ export async function consumeWebRedirectSignIn(): Promise<User | null> {
 
 /**
  * Consumes a deep-link auth callback (`endoffice://auth?state=...#id_token=...&access_token=...`)
- * inside the Android APK, validates the CSRF state nonce, and completes Firebase Auth via
- * `signInWithCredential`.
+ * inside the Android APK, validates the CSRF state nonce, and completes Firebase Auth.
  */
 export async function handleNativeAuthCallback(rawUrl: string): Promise<User | null> {
   if (!rawUrl || !rawUrl.startsWith('endoffice://auth')) return null;
@@ -189,25 +191,153 @@ export async function handleNativeAuthCallback(rawUrl: string): Promise<User | n
 
 /**
  * Checks whether the current browser page was opened as an Android APK Google Sign-In handoff.
+ * Also preserves `state` in sessionStorage so `signInWithRedirect` works seamlessly on Brave/Chrome.
  */
 export function getWebHandoffState(): string | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
-  if (params.get('app_login') !== '1') return null;
-  const state = params.get('state') || '';
-  return /^[a-f0-9]{16,64}$/i.test(state) ? state : null;
+  const isLogin = params.get('app_login') === '1';
+  const urlState = params.get('state') || '';
+  if (isLogin && /^[a-f0-9]{16,64}$/i.test(urlState)) {
+    try {
+      sessionStorage.setItem(HANDOFF_STATE_KEY, urlState);
+    } catch {
+      // Ignore storage failures
+    }
+    return urlState;
+  }
+  try {
+    const saved = sessionStorage.getItem(HANDOFF_STATE_KEY) || '';
+    if (/^[a-f0-9]{16,64}$/i.test(saved)) return saved;
+  } catch {
+    // Ignore storage failures
+  }
+  return null;
 }
 
-export async function runWebHandoffSignIn(state: string): Promise<string> {
-  const result = await signInWithPopup(auth, googleProvider);
-  const oauthCred = GoogleAuthProvider.credentialFromResult(result);
-  const idToken = oauthCred?.idToken || '';
-  const accessToken = oauthCred?.accessToken || '';
-  if (!idToken && !accessToken) {
-    throw new Error('Google belirteci alınamadı. Lütfen tekrar deneyin.');
+export function clearWebHandoffState(): void {
+  try {
+    sessionStorage.removeItem(HANDOFF_STATE_KEY);
+  } catch {
+    // Ignore storage failures
   }
+}
+
+export function buildDeepLinkFromTokens(
+  state: string,
+  idToken?: string | null,
+  accessToken?: string | null,
+): string {
   const hash = new URLSearchParams();
   if (idToken) hash.set('id_token', idToken);
   if (accessToken) hash.set('access_token', accessToken);
   return `endoffice://auth?state=${encodeURIComponent(state)}#${hash.toString()}`;
+}
+
+export async function runWebHandoffSignIn(state: string): Promise<string | null> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+    const idToken = oauthCred?.idToken || '';
+    const accessToken = oauthCred?.accessToken || '';
+    if (!idToken && !accessToken) {
+      throw new Error('Google belirteci alınamadı. Lütfen tekrar deneyin.');
+    }
+    clearWebHandoffState();
+    return buildDeepLinkFromTokens(state, idToken, accessToken);
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      try {
+        sessionStorage.setItem(HANDOFF_STATE_KEY, state);
+      } catch {
+        // Ignore storage failures
+      }
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function completeWebHandoffRedirect(state: string): Promise<string | null> {
+  const result = await getRedirectResult(auth);
+  if (!result) return null;
+  const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+  const idToken = oauthCred?.idToken || '';
+  const accessToken = oauthCred?.accessToken || '';
+  if (!idToken && !accessToken) return null;
+  clearWebHandoffState();
+  return buildDeepLinkFromTokens(state, idToken, accessToken);
+}
+
+interface IncomingNativeFileMeta {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+}
+
+/**
+ * Reads a file passed via Android "Şununla aç" (ACTION_VIEW) or "Paylaş" (ACTION_SEND)
+ * in safe 256 KB Base64 chunks so large PDFs/Presentations never crash the WebView.
+ */
+export async function consumePendingNativeFile(): Promise<File | null> {
+  const bridge = window.EndofficeNative;
+  if (!bridge?.consumePendingIncomingFile || !bridge.readIncomingFileChunk) {
+    return null;
+  }
+
+  let raw = '';
+  try {
+    raw = bridge.consumePendingIncomingFile() || '';
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+
+  let meta: IncomingNativeFileMeta;
+  try {
+    meta = JSON.parse(raw) as IncomingNativeFileMeta;
+  } catch {
+    return null;
+  }
+
+  if (!meta?.id || !Number.isFinite(meta.size) || meta.size <= 0) {
+    bridge.clearIncomingFile?.(meta?.id || '');
+    return null;
+  }
+
+  const chunkSize = 256 * 1024;
+  const parts: BlobPart[] = [];
+
+  try {
+    for (let offset = 0; offset < meta.size; offset += chunkSize) {
+      const length = Math.min(chunkSize, meta.size - offset);
+      const b64 = bridge.readIncomingFileChunk(meta.id, offset, length);
+      if (!b64) break;
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      parts.push(bytes);
+    }
+  } finally {
+    try {
+      bridge.clearIncomingFile?.(meta.id);
+    } catch {
+      // Ignore cleanup failures
+    }
+  }
+
+  if (parts.length === 0) return null;
+  const safeName = meta.name?.trim() || 'Acilan_Dosya';
+  return new File(parts, safeName, { type: meta.mime || 'application/octet-stream' });
 }

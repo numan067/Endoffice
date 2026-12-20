@@ -1,6 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
-import { getAuthErrorMessage, runWebHandoffSignIn } from '../utils/nativeAuth';
+import {
+  clearWebHandoffState,
+  completeWebHandoffRedirect,
+  getAuthErrorMessage,
+  runWebHandoffSignIn,
+} from '../utils/nativeAuth';
 
 interface WebAuthHandoffProps {
   state: string;
@@ -11,13 +16,32 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
   const [deepLink, setDeepLink] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    void completeWebHandoffRedirect(state)
+      .then((target) => {
+        if (!active || !target) return;
+        setDeepLink(target);
+        window.location.href = target;
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(getAuthErrorMessage(err));
+      });
+    return () => {
+      active = false;
+    };
+  }, [state]);
+
   const handleContinue = async () => {
     setError(null);
     setLoading(true);
     try {
       const target = await runWebHandoffSignIn(state);
-      setDeepLink(target);
-      window.location.href = target;
+      if (target) {
+        setDeepLink(target);
+        window.location.href = target;
+      }
     } catch (err) {
       setError(getAuthErrorMessage(err));
     } finally {
@@ -85,6 +109,17 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
             {loading ? 'Google açılıyor...' : 'Google ile Giriş Yap'}
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={() => {
+            clearWebHandoffState();
+            window.location.replace('/');
+          }}
+          className="mt-4 text-xs text-slate-500 hover:text-slate-300 cursor-pointer"
+        >
+          Web sürümüne geç
+        </button>
 
         {error && (
           <p className="mt-4 rounded-xl bg-red-950/60 px-3 py-2 text-xs text-red-300">

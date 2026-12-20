@@ -36,6 +36,7 @@ import { exportCompressedBackup, importCompressedBackup } from './utils/compress
 import { formatBytes } from './utils/officeFormats';
 import { escapeHtml } from './utils/fileIo';
 import {
+  consumePendingNativeFile,
   consumeWebRedirectSignIn,
   getAuthErrorMessage,
   getWebHandoffState,
@@ -249,6 +250,22 @@ export const App: React.FC = () => {
       void processNativeCallback(pending);
     }
 
+    const processIncomingFile = async () => {
+      try {
+        const incoming = await consumePendingNativeFile();
+        if (incoming) {
+          await handleImportFile(incoming);
+        }
+      } catch {
+        notify('Dışarıdan gelen dosya açılamadı.', 'error');
+      }
+    };
+
+    window.__onEndofficeIncomingFile = () => {
+      void processIncomingFile();
+    };
+    void processIncomingFile();
+
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
@@ -267,6 +284,7 @@ export const App: React.FC = () => {
     return () => {
       unsubscribe();
       delete window.__onEndofficeAuthCallback;
+      delete window.__onEndofficeIncomingFile;
       for (const timer of syncTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
