@@ -8,7 +8,7 @@ import {
 } from '../utils/nativeAuth';
 
 const FIREBASE_AUTH_SETTINGS_URL =
-  'https://console.firebase.google.com/project/gen-lang-client-0743859745/authentication/settings';
+  'https://console.firebase.google.com/u/1/project/gen-lang-client-0743859745/authentication/settings';
 
 interface WebAuthHandoffProps {
   state: string;
@@ -22,7 +22,10 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
 
   const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'numan067.github.io';
   const isUnauthorizedDomain = Boolean(
-    error && (error.includes('Authorized domains') || error.includes('numan067.github.io')),
+    error &&
+      (error.includes('Authorized domains') ||
+        error.includes('unauthorized-domain') ||
+        error.includes(currentHost)),
   );
 
   useEffect(() => {
@@ -146,7 +149,8 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
             {isUnauthorizedDomain && (
               <div className="mt-3 space-y-2">
                 <p className="text-[11px] leading-relaxed text-slate-300">
-                  Google güvenliği nedeniyle bu tek seferlik ücretsiz ayar Firebase hesabınızda
+                  Bu tek seferlik ücretsiz ayar Firebase hesabınızdaki{' '}
+                  <strong className="text-white">gen-lang-client-0743859745</strong> projesinde
                   yapılmalıdır (kart gerekmez):
                 </p>
                 <div className="flex items-center gap-2">

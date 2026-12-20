@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../utils/officeFormats';
 import { ADMIN_EMAIL, getInstalledVersion } from '../utils/releaseManager';
-import { APK_DOWNLOAD_URL, openExternalLink } from '../utils/nativeAuth';
+import { APK_DOWNLOAD_URL, isNativeAndroidApp, openExternalLink } from '../utils/nativeAuth';
 
 interface ProfileViewProps {
   user: User | null;
@@ -274,17 +274,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <ChevronRight className="h-4 w-4 text-slate-400" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => openExternalLink(APK_DOWNLOAD_URL)}
-            className="flex min-h-[56px] w-full items-center gap-3.5 px-4 text-left active:bg-slate-100 dark:active:bg-white/[0.04] cursor-pointer"
-          >
-            <Download className="h-5 w-5 text-blue-500 shrink-0" />
-            <span className="flex-1 text-sm font-medium text-slate-900 dark:text-slate-100">
-              Android APK İndir
-            </span>
-            <ChevronRight className="h-4 w-4 text-slate-400" />
-          </button>
+          {!isNativeAndroidApp() && (
+            <button
+              type="button"
+              onClick={() => openExternalLink(APK_DOWNLOAD_URL)}
+              className="flex min-h-[56px] w-full items-center gap-3.5 px-4 text-left active:bg-slate-100 dark:active:bg-white/[0.04] cursor-pointer"
+            >
+              <Download className="h-5 w-5 text-blue-500 shrink-0" />
+              <span className="flex-1 text-sm font-medium text-slate-900 dark:text-slate-100">
+                Android APK İndir
+              </span>
+              <ChevronRight className="h-4 w-4 text-slate-400" />
+            </button>
+          )}
 
           {user?.email === ADMIN_EMAIL && user.emailVerified && (
             <button

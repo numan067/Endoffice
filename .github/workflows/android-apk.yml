@@ -133,11 +133,30 @@ jobs:
                       with open(styles_path, "w", encoding="utf-8") as f:
                           f.write(s)
 
-          # 3. Patch AndroidManifest.xml: adjustResize, endoffice://auth, Open With & Share intents
+          # 3. Patch AndroidManifest.xml: install permission, FileProvider check, adjustResize, endoffice://auth, Open With & Share intents
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           if os.path.exists(manifest_path):
               with open(manifest_path, "r", encoding="utf-8") as f:
                   m = f.read()
+              if 'android.permission.REQUEST_INSTALL_PACKAGES' not in m:
+                  m = m.replace(
+                      '<application',
+                      '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n\n    <application',
+                      1,
+                  )
+              if 'androidx.core.content.FileProvider' not in m:
+                  provider_xml = "\n".join([
+                      '        <provider',
+                      '            android:name="androidx.core.content.FileProvider"',
+                      '            android:authorities="${applicationId}.fileprovider"',
+                      '            android:exported="false"',
+                      '            android:grantUriPermissions="true">',
+                      '            <meta-data',
+                      '                android:name="android.support.FILE_PROVIDER_PATHS"',
+                      '                android:resource="@xml/file_paths" />',
+                      '        </provider>',
+                  ])
+                  m = m.replace('</application>', provider_xml + '\n    </application>', 1)
               if 'android:windowSoftInputMode=' not in m:
                   m = m.replace(
                       'android:name=".MainActivity"',
@@ -258,6 +277,33 @@ jobs:
                   m = re.sub(r'(</activity>)', intent_filters + r'\n        \1', m, count=1)
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(m)
+
+          # 4. Ensure FileProvider file_paths.xml exposes cache/updates/ for in-app APK replacement
+          fp_dir = "android/app/src/main/res/xml"
+          os.makedirs(fp_dir, exist_ok=True)
+          fp_path = os.path.join(fp_dir, "file_paths.xml")
+          if os.path.exists(fp_path):
+              with open(fp_path, "r", encoding="utf-8") as f:
+                  fp = f.read()
+              if 'name="apk_updates"' not in fp and "</paths>" in fp:
+                  fp = fp.replace(
+                      "</paths>",
+                      '    <cache-path name="apk_updates" path="updates/" />\n</paths>',
+                      1,
+                  )
+                  with open(fp_path, "w", encoding="utf-8") as f:
+                      f.write(fp)
+          else:
+              fp_default = "\n".join([
+                  '<?xml version="1.0" encoding="utf-8"?>',
+                  '<paths xmlns:android="http://schemas.android.com/apk/res/android">',
+                  '    <external-path name="my_images" path="." />',
+                  '    <cache-path name="my_cache_images" path="." />',
+                  '    <cache-path name="apk_updates" path="updates/" />',
+                  '</paths>',
+              ])
+              with open(fp_path, "w", encoding="utf-8") as f:
+                  f.write(fp_default + "\n")
           PYEOF
 
           mkdir -p android/app/src/main/java/com/endoffice/app
@@ -266,39 +312,61 @@ jobs:
 
           import android.app.Activity;
           import android.content.Intent;
+          import android.content.pm.PackageInfo;
+          import android.content.pm.PackageManager;
           import android.database.Cursor;
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.provider.OpenableColumns;
+          import android.provider.Settings;
           import android.util.Base64;
           import android.view.View;
           import android.view.Window;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
           import androidx.activity.OnBackPressedCallback;
+          import androidx.core.content.FileProvider;
           import androidx.core.graphics.Insets;
           import androidx.core.view.ViewCompat;
           import androidx.core.view.WindowCompat;
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
+          import java.io.BufferedInputStream;
           import java.io.File;
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.io.RandomAccessFile;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Locale;
           import java.util.UUID;
           import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.atomic.AtomicBoolean;
           import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
               private static final int REQ_CREATE_DOCUMENT = 4207;
+              private static final String UPDATE_DIR_NAME = "updates";
+              private static final String UPDATE_APK_NAME = "ENDoffice-update.apk";
+              private static final String[] ALLOWED_UPDATE_HOSTS = new String[] {
+                  "github.com",
+                  "objects.githubusercontent.com",
+                  "release-assets.githubusercontent.com",
+                  "raw.githubusercontent.com",
+                  "numan067.github.io",
+                  "endoffice.web.app"
+              };
               private static String pendingAuthUrl = null;
               private static String pendingIncomingId = null;
               private static String pendingSaveTempId = null;
+              private final AtomicBoolean updateCancelled = new AtomicBoolean(false);
+              private final AtomicBoolean updateRunning = new AtomicBoolean(false);
+              private volatile boolean pendingInstallAfterPermission = false;
               private static final ConcurrentHashMap<String, IncomingFileRecord> incomingFiles = new ConcurrentHashMap<>();
               private static final ConcurrentHashMap<String, WriteSession> writeSessions = new ConcurrentHashMap<>();
               private static final ConcurrentHashMap<String, File> tempSaveFiles = new ConcurrentHashMap<>();
@@ -504,6 +572,348 @@ jobs:
                   @JavascriptInterface
                   public void setSystemBarsColor(String hex, boolean lightIcons) {
                       runOnUiThread(() -> applyBarColors(hex, lightIcons));
+                  }
+
+                  @JavascriptInterface
+                  public String getNativeAppVersion() {
+                      try {
+                          PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+                          long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                              ? info.getLongVersionCode()
+                              : info.versionCode;
+                          JSONObject obj = new JSONObject();
+                          obj.put("versionName", info.versionName == null ? "1.0.0" : info.versionName);
+                          obj.put("versionCode", code);
+                          obj.put("packageName", getPackageName());
+                          return obj.toString();
+                      } catch (Exception ignored) {
+                          return "";
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean canInstallUnknownPackages() {
+                      return canInstallPackagesInternal();
+                  }
+
+                  @JavascriptInterface
+                  public void openInstallPermissionSettings() {
+                      pendingInstallAfterPermission = true;
+                      runOnUiThread(() -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                  Intent intent = new Intent(
+                                      Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                      Uri.parse("package:" + getPackageName())
+                                  );
+                                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                  startActivity(intent);
+                                  return;
+                              }
+                          } catch (Exception ignored) {
+                          }
+                          try {
+                              Intent fallback = new Intent(Settings.ACTION_SECURITY_SETTINGS);
+                              fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              startActivity(fallback);
+                          } catch (Exception ignored) {
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public boolean hasDownloadedUpdate() {
+                      return isValidApkFile(getUpdateApkFile());
+                  }
+
+                  @JavascriptInterface
+                  public void clearDownloadedUpdate() {
+                      cleanupUpdateFiles();
+                  }
+
+                  @JavascriptInterface
+                  public void cancelInAppUpdate() {
+                      updateCancelled.set(true);
+                  }
+
+                  @JavascriptInterface
+                  public boolean startInAppUpdate(String rawUrl) {
+                      if (!isAllowedUpdateUrl(rawUrl)) {
+                          emitUpdateProgress("error", 0, 0, -1, false, "Güvenli olmayan güncelleme adresi reddedildi.");
+                          return false;
+                      }
+                      if (!updateRunning.compareAndSet(false, true)) {
+                          return true;
+                      }
+                      updateCancelled.set(false);
+                      new Thread(() -> downloadUpdateApk(rawUrl.trim()), "endoffice-updater").start();
+                      return true;
+                  }
+
+                  @JavascriptInterface
+                  public boolean installDownloadedUpdate() {
+                      File apk = getUpdateApkFile();
+                      if (!isValidApkFile(apk)) {
+                          emitUpdateProgress("error", 0, 0, -1, false, "İndirilen güncelleme paketi bulunamadı veya bozuk. Lütfen tekrar deneyin.");
+                          return false;
+                      }
+                      if (!canInstallPackagesInternal()) {
+                          pendingInstallAfterPermission = true;
+                          emitUpdateProgress("permission_required", 100, apk.length(), apk.length(), true, "Uygulamanın kendini güncelleyebilmesi için bir kez yükleme izni verin.");
+                          return false;
+                      }
+                      return launchApkInstaller(apk);
+                  }
+              }
+
+              private boolean canInstallPackagesInternal() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true;
+                  try {
+                      return getPackageManager().canRequestPackageInstalls();
+                  } catch (Exception ignored) {
+                      return false;
+                  }
+              }
+
+              private File getUpdateDir() {
+                  File dir = new File(getCacheDir(), UPDATE_DIR_NAME);
+                  if (!dir.exists()) {
+                      //noinspection ResultOfMethodCallIgnored
+                      dir.mkdirs();
+                  }
+                  return dir;
+              }
+
+              private File getUpdateApkFile() {
+                  return new File(getUpdateDir(), UPDATE_APK_NAME);
+              }
+
+              private File getUpdatePartFile() {
+                  return new File(getUpdateDir(), UPDATE_APK_NAME + ".part");
+              }
+
+              private void cleanupUpdateFiles() {
+                  File apk = getUpdateApkFile();
+                  File part = getUpdatePartFile();
+                  if (apk.exists()) {
+                      //noinspection ResultOfMethodCallIgnored
+                      apk.delete();
+                  }
+                  if (part.exists()) {
+                      //noinspection ResultOfMethodCallIgnored
+                      part.delete();
+                  }
+              }
+
+              private boolean isAllowedUpdateUrl(String rawUrl) {
+                  if (rawUrl == null) return false;
+                  try {
+                      URL u = new URL(rawUrl.trim());
+                      if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+                      String host = u.getHost();
+                      if (host == null || host.isEmpty()) return false;
+                      String lower = host.toLowerCase(Locale.ROOT);
+                      for (String allowed : ALLOWED_UPDATE_HOSTS) {
+                          if (lower.equals(allowed)) return true;
+                      }
+                      return lower.endsWith(".githubusercontent.com");
+                  } catch (Exception ignored) {
+                      return false;
+                  }
+              }
+
+              private boolean isValidApkFile(File file) {
+                  if (file == null || !file.exists() || file.length() < 100 * 1024L) {
+                      return false;
+                  }
+                  try (FileInputStream in = new FileInputStream(file)) {
+                      byte[] magic = new byte[4];
+                      if (in.read(magic) != 4) return false;
+                      if (magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04) {
+                          return false;
+                      }
+                  } catch (Exception ignored) {
+                      return false;
+                  }
+                  try {
+                      PackageInfo info = getPackageManager().getPackageArchiveInfo(file.getAbsolutePath(), 0);
+                      return info != null && getPackageName().equals(info.packageName);
+                  } catch (Exception ignored) {
+                      return false;
+                  }
+              }
+
+              private void emitUpdateProgress(String state, int percent, long downloaded, long total, boolean needsPermission, String message) {
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("state", state);
+                      obj.put("percent", Math.max(0, Math.min(100, percent)));
+                      obj.put("downloadedBytes", Math.max(0, downloaded));
+                      obj.put("totalBytes", total);
+                      obj.put("needsPermission", needsPermission);
+                      obj.put("message", message == null ? "" : message);
+                      final String payload = obj.toString();
+                      runOnUiThread(() -> {
+                          if (getBridge() == null || getBridge().getWebView() == null) return;
+                          WebView wv = getBridge().getWebView();
+                          wv.evaluateJavascript(
+                              "if (typeof window.__onEndofficeUpdateProgress === 'function') { window.__onEndofficeUpdateProgress(" + payload + "); }",
+                              null
+                          );
+                      });
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private void downloadUpdateApk(String startUrl) {
+                  HttpURLConnection conn = null;
+                  File partFile = getUpdatePartFile();
+                  File apkFile = getUpdateApkFile();
+                  try {
+                      if (partFile.exists()) {
+                          //noinspection ResultOfMethodCallIgnored
+                          partFile.delete();
+                      }
+                      emitUpdateProgress("downloading", 0, 0, -1, false, "Güncelleme sunucusuna bağlanılıyor...");
+
+                      String currentUrl = startUrl;
+                      int code = -1;
+                      for (int hop = 0; hop < 8; hop++) {
+                          if (updateCancelled.get()) {
+                              emitUpdateProgress("cancelled", 0, 0, -1, false, "Güncelleme indirmesi iptal edildi.");
+                              return;
+                          }
+                          if (!isAllowedUpdateUrl(currentUrl)) {
+                              emitUpdateProgress("error", 0, 0, -1, false, "Güvenli olmayan yönlendirme engellendi.");
+                              return;
+                          }
+                          URL url = new URL(currentUrl);
+                          conn = (HttpURLConnection) url.openConnection();
+                          conn.setInstanceFollowRedirects(false);
+                          conn.setConnectTimeout(20000);
+                          conn.setReadTimeout(30000);
+                          conn.setRequestProperty("User-Agent", "ENDoffice-Android-Updater");
+                          conn.setRequestProperty("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*");
+                          code = conn.getResponseCode();
+                          if (code == HttpURLConnection.HTTP_MOVED_PERM
+                              || code == HttpURLConnection.HTTP_MOVED_TEMP
+                              || code == HttpURLConnection.HTTP_SEE_OTHER
+                              || code == 307
+                              || code == 308) {
+                              String location = conn.getHeaderField("Location");
+                              conn.disconnect();
+                              conn = null;
+                              if (location == null || location.trim().isEmpty()) {
+                                  emitUpdateProgress("error", 0, 0, -1, false, "Güncelleme yönlendirmesi okunamadı.");
+                                  return;
+                              }
+                              currentUrl = new URL(url, location.trim()).toString();
+                              continue;
+                          }
+                          break;
+                      }
+
+                      if (conn == null || code != HttpURLConnection.HTTP_OK) {
+                          emitUpdateProgress("error", 0, 0, -1, false, "Güncelleme indirilemedi (HTTP " + code + ").");
+                          return;
+                      }
+
+                      long total = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                          ? conn.getContentLengthLong()
+                          : conn.getContentLength();
+                      long downloaded = 0;
+                      long lastEmitMs = 0;
+                      int lastPercent = -1;
+
+                      try (InputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
+                           FileOutputStream out = new FileOutputStream(partFile)) {
+                          byte[] buf = new byte[16384];
+                          int n;
+                          while ((n = in.read(buf)) != -1) {
+                              if (updateCancelled.get()) {
+                                  out.flush();
+                                  //noinspection ResultOfMethodCallIgnored
+                                  partFile.delete();
+                                  emitUpdateProgress("cancelled", 0, downloaded, total, false, "İndirme iptal edildi.");
+                                  return;
+                              }
+                              out.write(buf, 0, n);
+                              downloaded += n;
+                              long now = System.currentTimeMillis();
+                              int pct = total > 0 ? (int) Math.min(99, (downloaded * 100L) / total) : Math.min(95, (int) (downloaded / (64L * 1024L)));
+                              if (now - lastEmitMs >= 80 || pct != lastPercent) {
+                                  lastEmitMs = now;
+                                  lastPercent = pct;
+                                  emitUpdateProgress("downloading", pct, downloaded, total, false, "Uygulama içinde indiriliyor...");
+                              }
+                          }
+                          out.flush();
+                      }
+
+                      emitUpdateProgress("verifying", 100, downloaded, downloaded > 0 ? downloaded : total, false, "Paket doğrulanıyor...");
+
+                      if (!isValidApkFile(partFile)) {
+                          //noinspection ResultOfMethodCallIgnored
+                          partFile.delete();
+                          emitUpdateProgress("error", 0, 0, -1, false, "İndirilen paket doğrulanamadı. Lütfen tekrar deneyin.");
+                          return;
+                      }
+
+                      if (apkFile.exists()) {
+                          //noinspection ResultOfMethodCallIgnored
+                          apkFile.delete();
+                      }
+                      if (!partFile.renameTo(apkFile)) {
+                          try (InputStream in = new FileInputStream(partFile);
+                               FileOutputStream out = new FileOutputStream(apkFile)) {
+                              byte[] buf = new byte[16384];
+                              int n;
+                              while ((n = in.read(buf)) != -1) {
+                                  out.write(buf, 0, n);
+                              }
+                              out.flush();
+                          }
+                          //noinspection ResultOfMethodCallIgnored
+                          partFile.delete();
+                      }
+
+                      boolean needsPerm = !canInstallPackagesInternal();
+                      emitUpdateProgress(
+                          "ready",
+                          100,
+                          apkFile.length(),
+                          apkFile.length(),
+                          needsPerm,
+                          needsPerm
+                              ? "İndirme tamamlandı. Kurulum için bir kez izin verip güncelleyebilirsiniz."
+                              : "İndirme tamamlandı. Uygulamayı güncellemek için dokunun."
+                      );
+                  } catch (Exception e) {
+                      if (partFile.exists()) {
+                          //noinspection ResultOfMethodCallIgnored
+                          partFile.delete();
+                      }
+                      emitUpdateProgress("error", 0, 0, -1, false, "Bağlantı kesildi. İnternetinizi kontrol edip tekrar deneyin.");
+                  } finally {
+                      if (conn != null) {
+                          conn.disconnect();
+                      }
+                      updateRunning.set(false);
+                  }
+              }
+
+              private boolean launchApkInstaller(File apkFile) {
+                  try {
+                      Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile);
+                      Intent intent = new Intent(Intent.ACTION_VIEW);
+                      intent.setDataAndType(uri, "application/vnd.android.package-archive");
+                      intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                      startActivity(intent);
+                      emitUpdateProgress("installing", 100, apkFile.length(), apkFile.length(), false, "Güncelleme penceresi açıldı — Güncelle'ye dokunun.");
+                      return true;
+                  } catch (Exception ignored) {
+                      emitUpdateProgress("error", 100, apkFile.length(), apkFile.length(), false, "Kurulum penceresi açılamadı. Tekrar deneyin.");
+                      return false;
                   }
               }
 
@@ -745,7 +1155,30 @@ jobs:
                       }
                   });
 
+                  cleanupStaleUpdateApk();
                   handleIncomingIntent(getIntent());
+              }
+
+              private void cleanupStaleUpdateApk() {
+                  File apk = getUpdateApkFile();
+                  if (!apk.exists()) return;
+                  try {
+                      PackageInfo current = getPackageManager().getPackageInfo(getPackageName(), 0);
+                      PackageInfo cached = getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                      long currentCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                          ? current.getLongVersionCode()
+                          : current.versionCode;
+                      long cachedCode = cached == null
+                          ? -1L
+                          : (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                              ? cached.getLongVersionCode()
+                              : cached.versionCode);
+                      if (cached == null || !getPackageName().equals(cached.packageName) || cachedCode <= currentCode) {
+                          cleanupUpdateFiles();
+                      }
+                  } catch (Exception ignored) {
+                      cleanupUpdateFiles();
+                  }
               }
 
               @Override
@@ -753,6 +1186,22 @@ jobs:
                   super.onNewIntent(intent);
                   setIntent(intent);
                   handleIncomingIntent(intent);
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  if (pendingInstallAfterPermission) {
+                      pendingInstallAfterPermission = false;
+                      File apk = getUpdateApkFile();
+                      if (isValidApkFile(apk)) {
+                          if (canInstallPackagesInternal()) {
+                              launchApkInstaller(apk);
+                          } else {
+                              emitUpdateProgress("permission_required", 100, apk.length(), apk.length(), true, "Kurulum izni verilmedi. Güncellemek için izni açın.");
+                          }
+                      }
+                  }
               }
           }
           JAVAEOF
@@ -812,7 +1261,7 @@ jobs:
             "version": "1.0.${{ github.run_number }}",
             "versionCode": ${{ github.run_number }},
             "buildNumber": ${{ github.run_number }},
-            "releaseNotes": "ENDoffice v1.0.${{ github.run_number }}: Kalıcı imza anahtarı ile üzerine güncellenebilir APK, ücretsiz GitHub güncelleme kontrolü ve ücretsiz GitHub Pages web adresi.",
+            "releaseNotes": "ENDoffice v1.0.${{ github.run_number }}: Uygulama içinden yüzdelik indirme ve doğrudan üzerine kurulum desteği.",
             "forceUpdate": false,
             "apkUrl": "https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk",
             "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

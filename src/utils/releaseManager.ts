@@ -22,7 +22,42 @@ export interface AppReleaseInfo {
   source?: 'github' | 'firebase';
 }
 
+interface NativeVersionInfo {
+  versionName?: string;
+  versionCode?: number;
+  packageName?: string;
+}
+
+function readNativeVersionInfo(): NativeVersionInfo | null {
+  if (typeof window === 'undefined') return null;
+  const raw = window.EndofficeNative?.getNativeAppVersion?.();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as NativeVersionInfo;
+  } catch {
+    return null;
+  }
+}
+
+export function hasNativeInAppUpdater(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = window.EndofficeNative;
+  return Boolean(bridge?.startInAppUpdate && bridge?.installDownloadedUpdate);
+}
+
+export function getInstalledBuildNumber(): number {
+  const nativeInfo = readNativeVersionInfo();
+  if (nativeInfo && typeof nativeInfo.versionCode === 'number' && nativeInfo.versionCode > 0) {
+    return nativeInfo.versionCode;
+  }
+  return BUILT_IN_BUILD_NUMBER;
+}
+
 export function getInstalledVersion(): string {
+  const nativeInfo = readNativeVersionInfo();
+  if (nativeInfo?.versionName && /^\d+\.\d+\.\d+$/.test(nativeInfo.versionName)) {
+    return nativeInfo.versionName;
+  }
   try {
     const saved = localStorage.getItem(VERSION_STORAGE_KEY);
     if (saved && /^\d+\.\d+\.\d+$/.test(saved)) {
@@ -62,7 +97,7 @@ export function suggestNextPatchVersion(current: string): string {
 export function isReleaseNewer(
   remote: AppReleaseInfo | null,
   installedVersion = getInstalledVersion(),
-  installedBuild = BUILT_IN_BUILD_NUMBER,
+  installedBuild = getInstalledBuildNumber(),
 ): boolean {
   if (!remote) return false;
   if (

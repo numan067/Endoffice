@@ -29,6 +29,30 @@ interface EndofficeNativeBridge {
   beginTempSaveFile?: () => string;
   appendTempSaveChunk?: (tempId: string, base64Chunk: string) => boolean;
   launchCreateDocument?: (fileName: string, mimeType: string, tempId: string) => boolean;
+  getNativeAppVersion?: () => string;
+  canInstallUnknownPackages?: () => boolean;
+  openInstallPermissionSettings?: () => void;
+  hasDownloadedUpdate?: () => boolean;
+  clearDownloadedUpdate?: () => void;
+  cancelInAppUpdate?: () => void;
+  startInAppUpdate?: (url: string) => boolean;
+  installDownloadedUpdate?: () => boolean;
+}
+
+export interface NativeUpdateProgressPayload {
+  state:
+    | 'downloading'
+    | 'verifying'
+    | 'ready'
+    | 'permission_required'
+    | 'installing'
+    | 'cancelled'
+    | 'error';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  needsPermission?: boolean;
+  message?: string;
 }
 
 declare global {
@@ -41,6 +65,7 @@ declare global {
     __onEndofficeAuthCallback?: (rawUrl: string) => void;
     __onEndofficeIncomingFile?: () => void;
     __onEndofficeBackPressed?: () => boolean;
+    __onEndofficeUpdateProgress?: (payload: NativeUpdateProgressPayload) => void;
   }
 }
 
@@ -77,13 +102,18 @@ export function openExternalLink(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
+let lastConsumedAuthState = '';
+
 export function getAuthErrorMessage(err: unknown): string {
   const code =
     err && typeof err === 'object' && 'code' in err
       ? String((err as { code?: unknown }).code ?? '')
       : '';
+  const host = typeof window !== 'undefined' && window.location.hostname
+    ? window.location.hostname
+    : 'numan067.github.io';
   if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-    return 'Google giriş penceresi kapatıldı.';
+    return 'Google giriş penceresi kapatıldı. Tekrar dokunabilirsiniz.';
   }
   if (code === 'auth/popup-blocked') {
     return 'Açılır pencere engellendi. Yönlendirme ile devam ediliyor...';
@@ -92,13 +122,16 @@ export function getAuthErrorMessage(err: unknown): string {
     return 'İnternet bağlantısı yok. Bağlantınızı kontrol edin.';
   }
   if (code === 'auth/unauthorized-domain') {
-    return 'Firebase → Authentication → Settings → Authorized domains listesine numan067.github.io ekleyin (ücretsiz).';
+    return `Firebase gen-lang-client-0743859745 → Authentication → Settings → Authorized domains listesine ${host} ekleyin (ücretsiz).`;
   }
-  if (code === 'auth/operation-not-supported-in-this-environment') {
-    return 'Bu uygulama içi görünümde Google girişi için sistem tarayıcısı açılacak.';
+  if (code === 'auth/operation-not-supported-in-this-environment' || code === 'auth/web-storage-unsupported') {
+    return 'Bu tarayıcı ayarı giriş penceresini engelliyor. Lütfen Chrome/Brave ile tekrar deneyin.';
   }
-  if (code === 'auth/invalid-credential') {
-    return 'Google oturum anahtarı doğrulanamadı. Tekrar giriş yapın.';
+  if (code === 'auth/invalid-credential' || code === 'auth/missing-or-invalid-nonce') {
+    return 'Google oturum anahtarı doğrulanamadı. Lütfen tekrar giriş yapın.';
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    return 'Bu e-posta adresi farklı bir giriş yöntemiyle kayıtlı.';
   }
   return err instanceof Error && err.message
     ? err.message
@@ -114,6 +147,7 @@ export async function startGoogleSignIn(): Promise<{
 }> {
   if (isNativeAndroidApp()) {
     const state = createAuthNonce();
+    lastConsumedAuthState = '';
     try {
       localStorage.setItem(AUTH_STATE_KEY, state);
     } catch {
@@ -167,17 +201,28 @@ export async function handleNativeAuthCallback(rawUrl: string): Promise<User | n
   }
 
   const incomingState = parsed.searchParams.get('state') || '';
+  if (incomingState && incomingState === lastConsumedAuthState) {
+    return auth.currentUser;
+  }
+
   let expectedState = '';
   try {
     expectedState = localStorage.getItem(AUTH_STATE_KEY) || '';
-    localStorage.removeItem(AUTH_STATE_KEY);
   } catch {
     // Ignore storage issues
   }
 
   if (!expectedState || incomingState !== expectedState) {
+    if (auth.currentUser) return auth.currentUser;
     throw new Error('Oturum doğrulama kodu eşleşmedi. Lütfen tekrar giriş yapın.');
   }
+
+  try {
+    localStorage.removeItem(AUTH_STATE_KEY);
+  } catch {
+    // Ignore storage issues
+  }
+  lastConsumedAuthState = incomingState;
 
   const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
   const idToken = hashParams.get('id_token') || parsed.searchParams.get('id_token') || '';
@@ -202,6 +247,7 @@ export async function handleNativeAuthCallback(rawUrl: string): Promise<User | n
  */
 export function getWebHandoffState(): string | null {
   if (typeof window === 'undefined') return null;
+  if (isNativeAndroidApp()) return null;
   const params = new URLSearchParams(window.location.search);
   const isLogin = params.get('app_login') === '1';
   const urlState = params.get('state') || '';
