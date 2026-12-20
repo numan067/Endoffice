@@ -6,3 +6,6 @@ dev-dist/
 .env.*.local
 .DS_Store
 *.log
+
+# Exclude local chat screenshots from public repo & APK
+public/assets/aistudio/
