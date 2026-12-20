@@ -1,4 +1,14 @@
-export type AppModule = 'home' | 'docs' | 'sheets' | 'slides' | 'notes' | 'pdf' | 'viewer' | 'formats';
+export type AppModule =
+  | 'home'
+  | 'files'
+  | 'docs'
+  | 'sheets'
+  | 'slides'
+  | 'notes'
+  | 'pdf'
+  | 'viewer'
+  | 'formats'
+  | 'profile';
 export type FileType = 'doc' | 'sheet' | 'slide' | 'note' | 'pdf' | 'office';
 
 export type OfficeCategory =

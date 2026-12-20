@@ -35,7 +35,10 @@ export const AdminReleaseModal: React.FC<AdminReleaseModalProps> = ({
     if (!open) return;
     const base = currentRelease?.version ?? getInstalledVersion();
     setVersion(suggestNextPatchVersion(base));
-    setApkUrl(currentRelease?.apkUrl ?? '');
+    setApkUrl(
+      currentRelease?.apkUrl ||
+        'https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk',
+    );
     setReleaseNotes('');
     setForceUpdate(false);
     setError(null);

@@ -37,11 +37,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
       aria-label="Uygulama güncellemesi"
       className={
         isForced
-          ? 'no-print fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs'
-          : 'no-print fixed bottom-20 md:bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:w-[400px] z-50'
+          ? 'no-print fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs'
+          : 'no-print fixed bottom-safe-offset md:bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:w-[400px] z-50'
       }
     >
-      <div className="w-full max-w-md rounded-2xl border border-blue-200 dark:border-blue-900 bg-white dark:bg-slate-900 p-5 shadow-xl">
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#1e2024] p-5 shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <img

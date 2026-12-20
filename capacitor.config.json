@@ -2,17 +2,21 @@
   "appId": "com.endoffice.app",
   "appName": "ENDoffice",
   "webDir": "dist",
+  "backgroundColor": "#141518",
   "server": {
     "androidScheme": "https",
     "cleartext": false,
     "allowNavigation": [
       "*.firebaseapp.com",
       "*.googleapis.com",
-      "accounts.google.com"
+      "accounts.google.com",
+      "*.run.app"
     ]
   },
   "android": {
     "allowMixedContent": false,
-    "backgroundColor": "#ffffff"
+    "backgroundColor": "#141518",
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
   }
 }

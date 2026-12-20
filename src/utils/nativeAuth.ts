@@ -1,0 +1,213 @@
+import {
+  GoogleAuthProvider,
+  User,
+  getRedirectResult,
+  signInWithCredential,
+  signInWithPopup,
+  signInWithRedirect,
+} from 'firebase/auth';
+import { auth, googleProvider } from '../firebase';
+
+const AUTH_STATE_KEY = 'endoffice_auth_state_v1';
+export const LIVE_WEB_URL =
+  'https://ais-pre-bi5jx7kmxtwonhumetbw4h-765772929105.europe-west1.run.app';
+export const APK_DOWNLOAD_URL =
+  'https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk';
+
+interface EndofficeNativeBridge {
+  openExternalUrl?: (url: string) => void;
+  consumePendingAuthCallback?: () => string;
+  setSystemBarsColor?: (hex: string, lightIcons: boolean) => void;
+}
+
+declare global {
+  interface Window {
+    EndofficeNative?: EndofficeNativeBridge;
+    Capacitor?: {
+      isNativePlatform?: () => boolean;
+      getPlatform?: () => string;
+    };
+    __onEndofficeAuthCallback?: (rawUrl: string) => void;
+  }
+}
+
+export function isNativeAndroidApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.EndofficeNative) return true;
+  if (window.Capacitor?.isNativePlatform?.()) return true;
+  const ua = navigator.userAgent || '';
+  return /Android/i.test(ua) && /; wv\)/i.test(ua);
+}
+
+export function syncNativeSystemBars(theme: 'light' | 'dark'): void {
+  const color = theme === 'dark' ? '#141518' : '#f8fafc';
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', color);
+  try {
+    window.EndofficeNative?.setSystemBarsColor?.(color, theme === 'light');
+  } catch {
+    // Ignore when not running inside Android wrapper
+  }
+}
+
+function createAuthNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function openExternalLink(url: string): void {
+  if (window.EndofficeNative?.openExternalUrl) {
+    window.EndofficeNative.openExternalUrl(url);
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export function getAuthErrorMessage(err: unknown): string {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google giriş penceresi kapatıldı.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Açılır pencere engellendi. Yönlendirme ile tekrar deneniyor...';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'İnternet bağlantısı yok. Bağlantınızı kontrol edin.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'Bu alan adı Firebase giriş listesinde yetkilendirilmemiş.';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'Bu uygulama içi görünümde Google girişi için sistem tarayıcısı açılacak.';
+  }
+  if (code === 'auth/invalid-credential') {
+    return 'Google oturum anahtarı doğrulanamadı. Tekrar giriş yapın.';
+  }
+  return err instanceof Error && err.message
+    ? err.message
+    : 'Google girişi tamamlanamadı. Lütfen tekrar deneyin.';
+}
+
+/**
+ * Initiates Google sign-in properly for BOTH browsers/PWAs AND Capacitor Android APK.
+ * In Android APK WebView, Google blocks embedded OAuth (disallowed_useragent), so we
+ * open the real system Chrome browser to run Firebase Google Sign-In and hand back
+ * the verified Google credential via the `endoffice://auth` deep link.
+ */
+export async function startGoogleSignIn(): Promise<{
+  user: User | null;
+  handedOffToBrowser: boolean;
+}> {
+  if (isNativeAndroidApp()) {
+    const state = createAuthNonce();
+    try {
+      localStorage.setItem(AUTH_STATE_KEY, state);
+    } catch {
+      // Ignore storage failures
+    }
+    const handoffUrl = `${LIVE_WEB_URL}/?app_login=1&state=${encodeURIComponent(state)}`;
+    openExternalLink(handoffUrl);
+    return { user: null, handedOffToBrowser: true };
+  }
+
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return { user: cred.user, handedOffToBrowser: false };
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, handedOffToBrowser: true };
+    }
+    throw err;
+  }
+}
+
+export async function consumeWebRedirectSignIn(): Promise<User | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Consumes a deep-link auth callback (`endoffice://auth?state=...#id_token=...&access_token=...`)
+ * inside the Android APK, validates the CSRF state nonce, and completes Firebase Auth via
+ * `signInWithCredential`.
+ */
+export async function handleNativeAuthCallback(rawUrl: string): Promise<User | null> {
+  if (!rawUrl || !rawUrl.startsWith('endoffice://auth')) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  const incomingState = parsed.searchParams.get('state') || '';
+  let expectedState = '';
+  try {
+    expectedState = localStorage.getItem(AUTH_STATE_KEY) || '';
+    localStorage.removeItem(AUTH_STATE_KEY);
+  } catch {
+    // Ignore storage issues
+  }
+
+  if (!expectedState || incomingState !== expectedState) {
+    throw new Error('Oturum doğrulama kodu eşleşmedi. Lütfen tekrar giriş yapın.');
+  }
+
+  const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+  const idToken = hashParams.get('id_token') || parsed.searchParams.get('id_token') || '';
+  const accessToken =
+    hashParams.get('access_token') || parsed.searchParams.get('access_token') || '';
+
+  if (!idToken && !accessToken) {
+    throw new Error('Google oturum bilgisi alınamadı.');
+  }
+
+  const credential = GoogleAuthProvider.credential(
+    idToken || undefined,
+    accessToken || undefined,
+  );
+  const result = await signInWithCredential(auth, credential);
+  return result.user;
+}
+
+/**
+ * Checks whether the current browser page was opened as an Android APK Google Sign-In handoff.
+ */
+export function getWebHandoffState(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('app_login') !== '1') return null;
+  const state = params.get('state') || '';
+  return /^[a-f0-9]{16,64}$/i.test(state) ? state : null;
+}
+
+export async function runWebHandoffSignIn(state: string): Promise<string> {
+  const result = await signInWithPopup(auth, googleProvider);
+  const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+  const idToken = oauthCred?.idToken || '';
+  const accessToken = oauthCred?.accessToken || '';
+  if (!idToken && !accessToken) {
+    throw new Error('Google belirteci alınamadı. Lütfen tekrar deneyin.');
+  }
+  const hash = new URLSearchParams();
+  if (idToken) hash.set('id_token', idToken);
+  if (accessToken) hash.set('access_token', accessToken);
+  return `endoffice://auth?state=${encodeURIComponent(state)}#${hash.toString()}`;
+}

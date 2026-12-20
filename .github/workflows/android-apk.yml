@@ -44,7 +44,196 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Apply ENDoffice app icons and white adaptive background
+      - name: Configure native system bars, deep link auth handoff, and keyboard resize
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          import os, re
+
+          styles_path = "android/app/src/main/res/values/styles.xml"
+          if os.path.exists(styles_path):
+              with open(styles_path, "r", encoding="utf-8") as f:
+                  s = f.read()
+              extra_items = (
+                  '\n        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>'
+                  '\n        <item name="android:statusBarColor">#141518</item>'
+                  '\n        <item name="android:navigationBarColor">#141518</item>'
+                  '\n        <item name="android:windowLightStatusBar">false</item>'
+                  '\n        <item name="android:windowLightNavigationBar">false</item>'
+                  '\n        <item name="android:windowBackground">#141518</item>'
+              )
+              if 'windowOptOutEdgeToEdgeEnforcement' not in s:
+                  pattern = r'(<style[^>]*name="AppTheme\.NoActionBar"[^>]*>)(.*?)(</style>)'
+                  if re.search(pattern, s, re.S):
+                      s = re.sub(
+                          pattern,
+                          lambda m: m.group(1) + m.group(2) + extra_items + "\n    " + m.group(3),
+                          s,
+                          count=1,
+                          flags=re.S,
+                      )
+                      with open(styles_path, "w", encoding="utf-8") as f:
+                          f.write(s)
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  m = f.read()
+              if 'android:windowSoftInputMode=' not in m:
+                  m = m.replace(
+                      'android:name=".MainActivity"',
+                      'android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"',
+                  )
+              if 'android:scheme="endoffice"' not in m:
+                  intent_filter = (
+                      '\n            <intent-filter>'
+                      '\n                <action android:name="android.intent.action.VIEW" />'
+                      '\n                <category android:name="android.intent.category.DEFAULT" />'
+                      '\n                <category android:name="android.intent.category.BROWSABLE" />'
+                      '\n                <data android:scheme="endoffice" android:host="auth" />'
+                      '\n            </intent-filter>'
+                  )
+                  m = re.sub(r'(</activity>)', intent_filter + r'\n        \1', m, count=1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(m)
+          PYEOF
+
+          mkdir -p android/app/src/main/java/com/endoffice/app
+          cat > android/app/src/main/java/com/endoffice/app/MainActivity.java << 'JAVAEOF'
+          package com.endoffice.app;
+
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.Window;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+          import org.json.JSONObject;
+
+          public class MainActivity extends BridgeActivity {
+              private static String pendingAuthUrl = null;
+
+              private class EndofficeNativeBridge {
+                  @JavascriptInterface
+                  public void openExternalUrl(String url) {
+                      if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                          return;
+                      }
+                      runOnUiThread(() -> {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                              intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              startActivity(intent);
+                          } catch (Exception ignored) {
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public String consumePendingAuthCallback() {
+                      String url = pendingAuthUrl;
+                      pendingAuthUrl = null;
+                      return url == null ? "" : url;
+                  }
+
+                  @JavascriptInterface
+                  public void setSystemBarsColor(String hex, boolean lightIcons) {
+                      runOnUiThread(() -> applyBarColors(hex, lightIcons));
+                  }
+              }
+
+              private void applyBarColors(String hex, boolean lightIcons) {
+                  try {
+                      int color = Color.parseColor(hex);
+                      Window window = getWindow();
+                      window.setStatusBarColor(color);
+                      window.setNavigationBarColor(color);
+                      View content = findViewById(android.R.id.content);
+                      if (content != null) {
+                          content.setBackgroundColor(color);
+                      }
+                      WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
+                      if (controller != null) {
+                          controller.setAppearanceLightStatusBars(lightIcons);
+                          controller.setAppearanceLightNavigationBars(lightIcons);
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private void handleAuthIntent(Intent intent) {
+                  if (intent == null) return;
+                  Uri data = intent.getData();
+                  if (data == null) return;
+                  if ("endoffice".equals(data.getScheme()) && "auth".equals(data.getHost())) {
+                      final String rawUrl = data.toString();
+                      pendingAuthUrl = rawUrl;
+                      dispatchAuthToWebView(rawUrl);
+                  }
+              }
+
+              private void dispatchAuthToWebView(String rawUrl) {
+                  runOnUiThread(() -> {
+                      if (getBridge() == null || getBridge().getWebView() == null) return;
+                      WebView wv = getBridge().getWebView();
+                      String quoted = JSONObject.quote(rawUrl);
+                      wv.evaluateJavascript(
+                          "if (typeof window.__onEndofficeAuthCallback === 'function') { window.__onEndofficeAuthCallback(" + quoted + "); }",
+                          null
+                      );
+                  });
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  Window window = getWindow();
+                  WindowCompat.setDecorFitsSystemWindows(window, true);
+                  applyBarColors("#141518", false);
+
+                  View content = findViewById(android.R.id.content);
+                  if (content != null) {
+                      ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+                          Insets bars = insets.getInsets(
+                              WindowInsetsCompat.Type.systemBars()
+                              | WindowInsetsCompat.Type.displayCutout()
+                              | WindowInsetsCompat.Type.ime()
+                          );
+                          v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                          return WindowInsetsCompat.CONSUMED;
+                      });
+                      ViewCompat.requestApplyInsets(content);
+                  }
+
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      WebView wv = getBridge().getWebView();
+                      wv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                      wv.addJavascriptInterface(new EndofficeNativeBridge(), "EndofficeNative");
+                  }
+
+                  handleAuthIntent(getIntent());
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleAuthIntent(intent);
+              }
+          }
+          JAVAEOF
+
+      - name: Apply safe-zone ENDoffice app icons and solid white adaptive background
+        shell: bash
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends imagemagick
           SRC="public/pwa-512x512.png"
@@ -55,15 +244,18 @@ jobs:
             FG="$(echo "$entry" | cut -d: -f3)"
             DIR="android/app/src/main/res/mipmap-${DENSITY}"
             if [ -d "$DIR" ]; then
-              convert "$SRC" -resize "${SIZE}x${SIZE}" "$DIR/ic_launcher.png"
-              convert "$SRC" -resize "${SIZE}x${SIZE}" "$DIR/ic_launcher_round.png"
-              convert "$MASK" -resize "${FG}x${FG}" "$DIR/ic_launcher_foreground.png"
+              convert "$SRC" -resize "${SIZE}x${SIZE}" -gravity center -background white -extent "${SIZE}x${SIZE}" "$DIR/ic_launcher.png"
+              convert "$SRC" -resize "${SIZE}x${SIZE}" -gravity center -background white -extent "${SIZE}x${SIZE}" "$DIR/ic_launcher_round.png"
+              convert "$MASK" -resize "${FG}x${FG}" -gravity center -background white -extent "${FG}x${FG}" "$DIR/ic_launcher_foreground.png"
             fi
           done
           BG_XML="android/app/src/main/res/values/ic_launcher_background.xml"
-          if [ -f "$BG_XML" ]; then
-            sed -i 's/#[0-9a-fA-F]\{6\}/#FFFFFF/g' "$BG_XML"
-          fi
+          cat > "$BG_XML" << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#FFFFFF</color>
+          </resources>
+          EOF
 
       - name: Build installable Android APK
         working-directory: android
@@ -99,6 +291,6 @@ jobs:
         with:
           tag_name: "${{ steps.release_meta.outputs.tag }}"
           name: "${{ steps.release_meta.outputs.title }}"
-          body: "ENDoffice Android kurulum dosyası (herkes tarafından doğrudan indirilebilir)."
+          body: "ENDoffice Android kurulum dosyası (herkes tarafından doğrudan indirilebilir). Yenilikler: güvenli uygulama simgesi, sistem bar çakışma düzeltmesi, WPS tarzı mobil arayüz ve tarayıcı destekli Google girişi."
           make_latest: "true"
           files: ENDoffice.apk

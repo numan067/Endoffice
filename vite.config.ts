@@ -20,8 +20,8 @@ export default defineConfig({
         short_name: 'ENDoffice',
         description:
           'Tüm office programları ENDoffice — PDF, Word, Excel, PowerPoint ve daha fazlası tek uygulamada.',
-        theme_color: '#3b4cf0',
-        background_color: '#ffffff',
+        theme_color: '#141518',
+        background_color: '#141518',
         display: 'standalone',
         orientation: 'any',
         start_url: '/',

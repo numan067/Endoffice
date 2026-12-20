@@ -1,17 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { User, onAuthStateChanged, signOut } from 'firebase/auth';
 import {
-  CheckSquare,
-  FileSpreadsheet,
-  FileText,
+  Bell,
+  Folder,
   Home,
-  Layers,
+  LayoutGrid,
   Moon,
-  Presentation,
+  PlusSquare,
+  ScanLine,
+  Search,
   Sun,
+  User as UserIcon,
 } from 'lucide-react';
 import { AppModule, FileType, OfficeFile, ToastMessage } from './types';
-import { auth, googleProvider } from './firebase';
+import { auth } from './firebase';
 import {
   deleteCloudFile,
   ensureCloudBlobCached,
@@ -32,6 +34,15 @@ import { deleteBlob } from './utils/blobStore';
 import { importAnyOfficeFile } from './utils/officeParsers';
 import { exportCompressedBackup, importCompressedBackup } from './utils/compression';
 import { formatBytes } from './utils/officeFormats';
+import { escapeHtml } from './utils/fileIo';
+import {
+  consumeWebRedirectSignIn,
+  getAuthErrorMessage,
+  getWebHandoffState,
+  handleNativeAuthCallback,
+  startGoogleSignIn,
+  syncNativeSystemBars,
+} from './utils/nativeAuth';
 import { WorkspaceHome } from './components/WorkspaceHome';
 import { DocEditor } from './components/DocEditor';
 import { SheetEditor } from './components/SheetEditor';
@@ -40,6 +51,9 @@ import { NoteEditor } from './components/NoteEditor';
 import { PdfViewer } from './components/PdfViewer';
 import { UniversalInspector } from './components/UniversalInspector';
 import { FormatsDirectory } from './components/FormatsDirectory';
+import { ProfileView } from './components/ProfileView';
+import { QuickActionSheet } from './components/QuickActionSheet';
+import { WebAuthHandoff } from './components/WebAuthHandoff';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { AccountMenu } from './components/AccountMenu';
@@ -54,17 +68,14 @@ import {
   subscribeToRelease,
 } from './utils/releaseManager';
 
-const NAV_ITEMS: Array<{
-  id: AppModule;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'home', label: 'Ana Sayfa', icon: Home },
-  { id: 'docs', label: 'Belgeler', icon: FileText },
-  { id: 'sheets', label: 'Tablolar', icon: FileSpreadsheet },
-  { id: 'slides', label: 'Sunumlar', icon: Presentation },
-  { id: 'notes', label: 'Notlar', icon: CheckSquare },
-  { id: 'formats', label: 'Formatlar', icon: Layers },
+const DESKTOP_NAV: Array<{ id: AppModule; label: string }> = [
+  { id: 'home', label: 'Giriş' },
+  { id: 'files', label: 'Dosyalar' },
+  { id: 'docs', label: 'Belgeler' },
+  { id: 'sheets', label: 'Tablolar' },
+  { id: 'slides', label: 'Sunular' },
+  { id: 'notes', label: 'Notlar' },
+  { id: 'formats', label: 'Keşfet' },
 ];
 
 const MODULE_TO_TYPE: Record<'docs' | 'sheets' | 'slides' | 'notes', 'doc' | 'sheet' | 'slide' | 'note'> = {
@@ -83,17 +94,54 @@ const TYPE_TO_MODULE: Record<FileType, AppModule> = {
   office: 'viewer',
 };
 
+async function compressImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Görsel okunamadı.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Görsel işlenemedi.'));
+      img.onload = () => {
+        const maxSide = 1400;
+        let { width, height } = img;
+        if (width > maxSide || height > maxSide) {
+          const ratio = Math.min(maxSide / width, maxSide / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export const App: React.FC = () => {
+  const handoffState = getWebHandoffState();
   const [files, setFiles] = useState<OfficeFile[]>(() => loadFiles());
   const [activeModule, setActiveModule] = useState<AppModule>('home');
+  const [filesFilter, setFilesFilter] = useState<'all' | FileType>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme());
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [importing, setImporting] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
 
   // Firebase Auth & Compressed Cloud Sync State
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [cloudStats, setCloudStats] = useState<{
     originalBytes: number;
@@ -119,6 +167,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     saveTheme(theme);
+    syncNativeSystemBars(theme);
   }, [theme]);
 
   useEffect(() => {
@@ -169,7 +218,37 @@ export const App: React.FC = () => {
     }
   };
 
+  // Auth listener + web redirect completion + Android deep-link auth callback
   useEffect(() => {
+    if (handoffState) return;
+
+    void consumeWebRedirectSignIn().then((redirectUser) => {
+      if (redirectUser) {
+        notify(`Hoş geldiniz, ${redirectUser.displayName || redirectUser.email}.`, 'success');
+      }
+    });
+
+    const processNativeCallback = async (rawUrl: string) => {
+      if (!rawUrl) return;
+      try {
+        const signedInUser = await handleNativeAuthCallback(rawUrl);
+        if (signedInUser) {
+          notify(`Hoş geldiniz, ${signedInUser.displayName || signedInUser.email}.`, 'success');
+        }
+      } catch (err) {
+        notify(getAuthErrorMessage(err), 'error');
+      }
+    };
+
+    window.__onEndofficeAuthCallback = (rawUrl: string) => {
+      void processNativeCallback(rawUrl);
+    };
+
+    const pending = window.EndofficeNative?.consumePendingAuthCallback?.() ?? '';
+    if (pending) {
+      void processNativeCallback(pending);
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
@@ -184,20 +263,28 @@ export const App: React.FC = () => {
         setCloudStats(null);
       }
     });
+
     return () => {
       unsubscribe();
+      delete window.__onEndofficeAuthCallback;
       for (const timer of syncTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
     };
-  }, []);
+  }, [handoffState]);
 
   useEffect(() => {
+    if (handoffState) return;
     const unsubscribe = subscribeToRelease((release) => {
       setLatestRelease(release);
     });
     return () => unsubscribe();
-  }, []);
+  }, [handoffState]);
+
+  // Dedicated Chrome Google Sign-In handoff screen when launched from Android APK
+  if (handoffState) {
+    return <WebAuthHandoff state={handoffState} />;
+  }
 
   const installedVersion = getInstalledVersion();
   const hasNewRemoteRelease = Boolean(
@@ -213,6 +300,14 @@ export const App: React.FC = () => {
       hasNewRemoteRelease ? latestRelease?.version ?? null : null,
       swNeedRefresh ? updateServiceWorker : undefined,
     );
+  };
+
+  const handleCheckUpdate = () => {
+    if (hasNewRemoteRelease || swNeedRefresh) {
+      setDismissedVersion(null);
+      return;
+    }
+    notify(`Uygulamanız güncel (v${installedVersion}).`, 'success');
   };
 
   const scheduleCloudSave = (file: OfficeFile, includeBinaryChunks = false) => {
@@ -239,11 +334,18 @@ export const App: React.FC = () => {
   };
 
   const handleSignIn = async () => {
+    setSigningIn(true);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      notify(`Hoş geldiniz, ${cred.user.displayName || cred.user.email}.`, 'success');
-    } catch {
-      notify('Google girişi iptal edildi veya tamamlanamadı.', 'error');
+      const res = await startGoogleSignIn();
+      if (res.user) {
+        notify(`Hoş geldiniz, ${res.user.displayName || res.user.email}.`, 'success');
+      } else if (res.handedOffToBrowser) {
+        notify('Google girişi için tarayıcı açılıyor...', 'neutral');
+      }
+    } catch (err) {
+      notify(getAuthErrorMessage(err), 'error');
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -276,7 +378,7 @@ export const App: React.FC = () => {
           ? 0
           : Math.max(0, Math.round(((totalOrig - totalComp) / totalOrig) * 100));
       notify(
-        `${uploaded} dosya sıkıştırılıp yüklendi: ${formatBytes(totalOrig)} → ${formatBytes(totalComp)} (%${saved} tasarruf)`,
+        `${uploaded} dosya yüklendi: ${formatBytes(totalOrig)} → ${formatBytes(totalComp)} (%${saved} tasarruf)`,
         'success',
       );
     } catch {
@@ -297,7 +399,7 @@ export const App: React.FC = () => {
       try {
         await ensureCloudBlobCached(user.uid, target);
       } catch {
-        // Proceed with local cache fallback message in viewer
+        // Proceed with local cache fallback in viewer
       } finally {
         setImporting(false);
       }
@@ -315,15 +417,37 @@ export const App: React.FC = () => {
     scheduleCloudSave(created, false);
   };
 
-  const handleNavClick = (mod: AppModule) => {
-    if (mod === 'home') {
-      setActiveModule('home');
-      setActiveFileId(null);
-      return;
+  const handleScanImage = async (rawImage: File) => {
+    setImporting(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(rawImage);
+      const titleBase = rawImage.name.replace(/\.[^.]+$/, '') || 'Taranan Belge';
+      const created: OfficeFile = {
+        id: createId('doc'),
+        title: titleBase,
+        type: 'doc',
+        updatedAt: nowIso(),
+        doc: {
+          html: `<h1>${escapeHtml(titleBase)}</h1><p><img src="${dataUrl}" alt="${escapeHtml(titleBase)}" style="max-width:100%;height:auto;border-radius:8px;" /></p><p></p>`,
+        },
+      };
+      setFiles((prev) => [created, ...prev]);
+      setActiveFileId(created.id);
+      setActiveModule('docs');
+      scheduleCloudSave(created, false);
+      notify('Görsel belge olarak eklendi.', 'success');
+    } catch {
+      notify('Görsel eklenirken hata oluştu.', 'error');
+    } finally {
+      setImporting(false);
     }
-    if (mod === 'formats') {
-      setActiveModule('formats');
+  };
+
+  const handleNavClick = (mod: AppModule, nextFilter: 'all' | FileType = 'all') => {
+    if (mod === 'home' || mod === 'files' || mod === 'formats' || mod === 'profile') {
+      setActiveModule(mod);
       setActiveFileId(null);
+      if (mod === 'files') setFilesFilter(nextFilter);
       return;
     }
     if (mod === 'pdf' || mod === 'viewer') return;
@@ -376,16 +500,12 @@ export const App: React.FC = () => {
 
   const handleDeleteFile = (id: string) => {
     const target = files.find((f) => f.id === id);
-    if (target?.pdf?.blobKey) {
-      void deleteBlob(target.pdf.blobKey);
-    }
-    if (target?.office?.blobKey) {
-      void deleteBlob(target.office.blobKey);
-    }
+    if (target?.pdf?.blobKey) void deleteBlob(target.pdf.blobKey);
+    if (target?.office?.blobKey) void deleteBlob(target.office.blobKey);
     setFiles((prev) => prev.filter((f) => f.id !== id));
     if (activeFileId === id) {
       setActiveFileId(null);
-      setActiveModule('home');
+      setActiveModule('files');
     }
     if (user) {
       void deleteCloudFile(user.uid, id).catch(() => {
@@ -442,15 +562,103 @@ export const App: React.FC = () => {
     }
   };
 
+  const isInEditor =
+    activeFile &&
+    (activeModule === 'docs' ||
+      activeModule === 'sheets' ||
+      activeModule === 'slides' ||
+      activeModule === 'notes' ||
+      activeModule === 'pdf' ||
+      activeModule === 'viewer');
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* Three-Zone Top Navigation Bar */}
-      <header className="no-print sticky top-0 z-30 flex h-[57px] items-center justify-between gap-3 sm:gap-6 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-3 sm:px-6 backdrop-blur-xs">
+    <div className="min-h-[100dvh] bg-slate-50 text-slate-900 dark:bg-[#141518] dark:text-[#f2f3f5]">
+      {/* Native Mobile Top Bar (Matches WPS Office Screenshot) */}
+      {!isInEditor && (
+        <header className="no-print sticky top-0 z-30 md:hidden pt-safe bg-slate-50/95 dark:bg-[#141518]/95 backdrop-blur-md">
+          <div className="flex h-[56px] items-center gap-2.5 px-3.5">
+            {/* Avatar / Account button */}
+            <button
+              type="button"
+              onClick={() => handleNavClick('profile')}
+              aria-label="Hesap ve ayarlar"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-slate-200 dark:bg-[#2a2d34] text-slate-600 dark:text-slate-300 active:scale-95 transition-transform cursor-pointer"
+            >
+              {user?.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName ?? 'Hesap'}
+                  referrerPolicy="no-referrer"
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <UserIcon className="h-5 w-5" />
+              )}
+            </button>
+
+            {/* Pill Search Bar */}
+            <div className="relative flex flex-1 items-center rounded-full bg-slate-200/75 dark:bg-[#222429] px-3 h-9 min-w-0">
+              <Search className="h-4 w-4 text-slate-500 dark:text-[#7e8490] shrink-0" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearchQuery(val);
+                  if (val.trim() && activeModule !== 'files') {
+                    setActiveModule('files');
+                  }
+                }}
+                placeholder="Dosya veya uzantı ara..."
+                className="flex-1 min-w-0 bg-transparent px-2 text-[13px] text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-[#7e8490] focus:outline-none"
+              />
+              <button
+                type="button"
+                aria-label="Tara veya içe aktar"
+                onClick={() => setSheetOpen(true)}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-500 dark:text-[#9ea3ae] active:bg-black/10 dark:active:bg-white/10 cursor-pointer"
+              >
+                <ScanLine className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Notification / Update Bell */}
+            <button
+              type="button"
+              onClick={handleCheckUpdate}
+              aria-label="Bildirimler ve güncellemeler"
+              className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-slate-700 dark:text-[#e4e6ea] active:bg-black/5 dark:active:bg-white/10 cursor-pointer"
+            >
+              <Bell className="h-5 w-5" />
+              {(hasNewRemoteRelease || swNeedRefresh) && (
+                <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-[#f25c43]" />
+              )}
+            </button>
+
+            {/* Compact Brand Logo Tile */}
+            <button
+              type="button"
+              onClick={() => handleNavClick('formats')}
+              aria-label="ENDoffice Formatlar"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white p-0.5 shadow-xs cursor-pointer"
+            >
+              <img
+                src="/pwa-192x192.png"
+                alt="ENDoffice"
+                className="h-full w-full object-contain"
+              />
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Desktop Top Navigation Bar */}
+      <header className="no-print sticky top-0 z-30 hidden md:flex h-[58px] items-center justify-between gap-6 border-b border-slate-200 dark:border-white/[0.06] bg-white/95 dark:bg-[#141518]/95 px-6 backdrop-blur-md">
         <button
           type="button"
           onClick={() => handleNavClick('home')}
           aria-label="ENDoffice Ana Sayfa"
-          className="inline-flex items-center rounded-md bg-white px-1.5 py-0.5 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center rounded-lg bg-white px-2 py-0.5 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <img
             src="/endoffice-logo.png"
@@ -459,8 +667,8 @@ export const App: React.FC = () => {
           />
         </button>
 
-        <nav className="hidden md:flex items-center gap-5 lg:gap-6" aria-label="Uygulama modülleri">
-          {NAV_ITEMS.map((item) => {
+        <nav className="flex items-center gap-6" aria-label="Uygulama modülleri">
+          {DESKTOP_NAV.map((item) => {
             const active = activeModule === item.id;
             return (
               <button
@@ -469,8 +677,8 @@ export const App: React.FC = () => {
                 onClick={() => handleNavClick(item.id)}
                 className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
                   active
-                    ? 'text-blue-700 dark:text-blue-400 border-b-2 border-blue-700 dark:border-blue-400'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    ? 'text-[#f25c43] border-b-2 border-[#f25c43]'
+                    : 'text-slate-600 dark:text-[#9ea3ae] hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 {item.label}
@@ -479,7 +687,7 @@ export const App: React.FC = () => {
           })}
         </nav>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton />
           <AccountMenu
             user={user}
@@ -496,7 +704,7 @@ export const App: React.FC = () => {
             type="button"
             onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
             aria-label={theme === 'light' ? 'Koyu temaya geç' : 'Açık temaya geç'}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer shrink-0"
           >
             {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
           </button>
@@ -510,17 +718,54 @@ export const App: React.FC = () => {
             onBack={() => handleNavClick('home')}
             onImportFile={handleImportFile}
           />
-        ) : activeModule === 'home' || !activeFile ? (
+        ) : activeModule === 'profile' ? (
+          <ProfileView
+            user={user}
+            authReady={authReady}
+            syncing={syncing}
+            signingIn={signingIn}
+            theme={theme}
+            fileCount={files.length}
+            cloudStats={cloudStats}
+            hasUpdate={hasNewRemoteRelease || swNeedRefresh}
+            latestVersion={hasNewRemoteRelease ? latestRelease?.version ?? null : null}
+            onSignIn={() => void handleSignIn()}
+            onSignOut={() => void handleSignOut()}
+            onSyncNow={() => user && void pullCloudFiles(user.uid, true)}
+            onUploadLocalAll={() => void handleUploadLocalAll()}
+            onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+            onExportBackup={() => void handleExportBackup()}
+            onImportBackup={(f) => void handleImportFile(f)}
+            onOpenFormats={() => handleNavClick('formats')}
+            onCheckUpdate={handleCheckUpdate}
+            onOpenAdminRelease={() => setAdminModalOpen(true)}
+          />
+        ) : activeModule === 'home' || activeModule === 'files' || !activeFile ? (
           <WorkspaceHome
+            mode={activeModule === 'files' ? 'files' : 'home'}
             files={files}
+            user={user}
+            syncing={syncing}
+            signingIn={signingIn}
+            cloudStats={cloudStats}
+            hasUpdate={hasNewRemoteRelease || swNeedRefresh}
+            latestVersion={hasNewRemoteRelease ? latestRelease?.version ?? null : null}
+            externalQuery={searchQuery}
+            onExternalQueryChange={setSearchQuery}
+            initialFilter={filesFilter}
             onOpenFile={(id) => void openFile(id)}
             onCreateFile={handleCreateFile}
             onRenameFile={handleRenameFile}
             onDuplicateFile={handleDuplicateFile}
             onDeleteFile={handleDeleteFile}
-            onImportFile={handleImportFile}
+            onImportFile={(f) => void handleImportFile(f)}
             onOpenFormats={() => handleNavClick('formats')}
+            onOpenFilesTab={(f) => handleNavClick('files', f ?? 'all')}
             onExportBackup={() => void handleExportBackup()}
+            onSignIn={() => void handleSignIn()}
+            onSyncNow={() => user && void pullCloudFiles(user.uid, true)}
+            onUploadLocalAll={() => void handleUploadLocalAll()}
+            onCheckUpdate={handleCheckUpdate}
           />
         ) : activeFile.type === 'pdf' ? (
           <PdfViewer
@@ -564,37 +809,90 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Mobile Bottom Navigation */}
-      <nav
-        aria-label="Mobil navigasyon"
-        className="no-print fixed bottom-0 left-0 right-0 z-30 flex md:hidden items-center justify-around border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-1 py-1 backdrop-blur-xs"
-      >
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = activeModule === item.id;
-          return (
+      {/* Native 5-Tab Mobile Bottom Navigation Bar (Matches WPS Screenshot) */}
+      {!isInEditor && (
+        <nav
+          aria-label="Mobil navigasyon"
+          className="no-print fixed bottom-0 left-0 right-0 z-40 md:hidden pb-safe border-t border-slate-200/80 dark:border-white/[0.06] bg-white/95 dark:bg-[#1a1c20]/95 backdrop-blur-md"
+        >
+          <div className="grid grid-cols-5 h-[58px] items-center">
             <button
-              key={item.id}
               type="button"
-              onClick={() => handleNavClick(item.id)}
-              className={`flex min-h-[44px] flex-1 flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[10px] font-medium transition-colors cursor-pointer ${
-                active
-                  ? 'text-blue-700 dark:text-blue-400'
-                  : 'text-slate-500 dark:text-slate-400'
+              onClick={() => handleNavClick('home')}
+              className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                activeModule === 'home'
+                  ? 'text-[#f25c43]'
+                  : 'text-slate-500 dark:text-[#9ea3ae]'
               }`}
             >
-              <Icon className="h-4 w-4" />
-              <span className="truncate">{item.label === 'Ana Sayfa' ? 'Ev' : item.label}</span>
+              <Home className="h-5 w-5" />
+              <span>Giriş</span>
             </button>
-          );
-        })}
-      </nav>
+
+            <button
+              type="button"
+              onClick={() => handleNavClick('files', 'all')}
+              className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                activeModule === 'files'
+                  ? 'text-[#f25c43]'
+                  : 'text-slate-500 dark:text-[#9ea3ae]'
+              }`}
+            >
+              <Folder className="h-5 w-5" />
+              <span>Dosyalar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSheetOpen(true)}
+              className="flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-slate-600 dark:text-[#e4e6ea] active:scale-95 transition-transform cursor-pointer"
+            >
+              <PlusSquare className="h-5 w-5" />
+              <span>Tara</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleNavClick('formats')}
+              className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                activeModule === 'formats'
+                  ? 'text-[#f25c43]'
+                  : 'text-slate-500 dark:text-[#9ea3ae]'
+              }`}
+            >
+              <LayoutGrid className="h-5 w-5" />
+              <span>Keşfet</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleNavClick('profile')}
+              className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                activeModule === 'profile'
+                  ? 'text-[#f25c43]'
+                  : 'text-slate-500 dark:text-[#9ea3ae]'
+              }`}
+            >
+              <UserIcon className="h-5 w-5" />
+              <span>Ben</span>
+            </button>
+          </div>
+        </nav>
+      )}
+
+      <QuickActionSheet
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        onCreateFile={handleCreateFile}
+        onImportFile={(f) => void handleImportFile(f)}
+        onScanImage={(f) => void handleScanImage(f)}
+      />
 
       {/* Import Loading Toast */}
       {importing && (
         <div
           role="status"
-          className="no-print fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-50 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 shadow-sm"
+          className="no-print fixed bottom-safe-offset md:bottom-5 left-1/2 -translate-x-1/2 z-50 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#1e2024] px-4 py-2.5 text-sm font-medium text-slate-900 dark:text-white shadow-xl"
         >
           Dosya hazırlanıyor...
         </div>
@@ -629,10 +927,10 @@ export const App: React.FC = () => {
       {toast && !importing && (
         <div
           role="status"
-          className={`no-print fixed bottom-20 md:bottom-5 right-4 sm:right-5 z-50 rounded-lg border px-4 py-2.5 text-sm font-medium shadow-sm ${
+          className={`no-print fixed bottom-safe-offset md:bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 rounded-xl border px-4 py-2.5 text-sm font-medium shadow-xl ${
             toast.tone === 'error'
-              ? 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950 text-red-800 dark:text-red-200'
-              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100'
+              ? 'border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950 text-red-800 dark:text-red-200'
+              : 'border-slate-200 dark:border-white/10 bg-white dark:bg-[#1e2024] text-slate-900 dark:text-white'
           }`}
         >
           {toast.text}
