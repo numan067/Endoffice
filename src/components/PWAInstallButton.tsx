@@ -42,7 +42,7 @@ export const PWAInstallButton: React.FC = () => {
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <img
-                  src="/pwa-192x192.png"
+                  src="./pwa-192x192.png"
                   alt="ENDoffice uygulama simgesi"
                   className="h-12 w-12 rounded-xl border border-slate-200 dark:border-slate-700 bg-white p-1"
                 />

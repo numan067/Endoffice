@@ -11,8 +11,7 @@ import { auth, googleProvider } from '../firebase';
 const AUTH_STATE_KEY = 'endoffice_auth_state_v1';
 const HANDOFF_STATE_KEY = 'endoffice_handoff_state_v1';
 
-export const LIVE_WEB_URL =
-  'https://ais-pre-bi5jx7kmxtwonhumetbw4h-765772929105.europe-west1.run.app';
+export const LIVE_WEB_URL = 'https://numan067.github.io/Endoffice';
 export const APK_DOWNLOAD_URL =
   'https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk';
 
@@ -85,7 +84,7 @@ export function getAuthErrorMessage(err: unknown): string {
     return 'İnternet bağlantısı yok. Bağlantınızı kontrol edin.';
   }
   if (code === 'auth/unauthorized-domain') {
-    return 'Bu alan adı Firebase giriş listesinde yetkilendirilmemiş.';
+    return 'Firebase → Authentication → Settings → Authorized domains listesine numan067.github.io ekleyin (ücretsiz).';
   }
   if (code === 'auth/operation-not-supported-in-this-environment') {
     return 'Bu uygulama içi görünümde Google girişi için sistem tarayıcısı açılacak.';

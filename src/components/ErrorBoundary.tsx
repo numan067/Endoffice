@@ -27,7 +27,7 @@ export class ErrorBoundary extends React.Component<
         <div className="flex min-h-screen items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
           <div className="max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center">
             <img
-              src="/pwa-192x192.png"
+              src="./pwa-192x192.png"
               alt="ENDoffice"
               className="mx-auto h-14 w-14 rounded-xl border border-slate-200 dark:border-slate-700 bg-white p-1"
             />

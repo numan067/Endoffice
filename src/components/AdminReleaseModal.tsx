@@ -14,7 +14,7 @@ interface AdminReleaseModalProps {
   onPublished: (version: string) => void;
 }
 
-const LIVE_URL = 'https://ais-pre-bi5jx7kmxtwonhumetbw4h-765772929105.europe-west1.run.app';
+const LIVE_URL = 'https://numan067.github.io/Endoffice/';
 
 export const AdminReleaseModal: React.FC<AdminReleaseModalProps> = ({
   open,

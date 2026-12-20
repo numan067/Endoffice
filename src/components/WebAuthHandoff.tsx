@@ -53,7 +53,7 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
     <div className="flex min-h-[100dvh] items-center justify-center bg-[#141518] px-5 text-[#f2f3f5]">
       <div className="w-full max-w-sm rounded-3xl bg-[#1e2024] border border-white/[0.08] p-7 text-center shadow-2xl">
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-white p-2">
-          <img src="/pwa-192x192.png" alt="ENDoffice" className="h-full w-full object-contain" />
+          <img src="./pwa-192x192.png" alt="ENDoffice" className="h-full w-full object-contain" />
         </div>
 
         <h1 className="mt-5 font-display text-xl font-bold text-white">

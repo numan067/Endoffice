@@ -64,8 +64,9 @@ import { useRegisterSW } from 'virtual:pwa-register/react';
 import {
   AppReleaseInfo,
   applyInAppUpdate,
-  compareSemver,
+  checkGitHubRelease,
   getInstalledVersion,
+  isReleaseNewer,
   subscribeToRelease,
 } from './utils/releaseManager';
 
@@ -149,8 +150,9 @@ export const App: React.FC = () => {
     compressedBytes: number;
   } | null>(null);
 
-  // Real-Time In-App Update & Admin Release State
-  const [latestRelease, setLatestRelease] = useState<AppReleaseInfo | null>(null);
+  // Real-Time In-App Update & Admin Release State (GitHub free + Firestore)
+  const [githubRelease, setGithubRelease] = useState<AppReleaseInfo | null>(null);
+  const [firebaseRelease, setFirebaseRelease] = useState<AppReleaseInfo | null>(null);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
 
@@ -293,10 +295,17 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (handoffState) return;
-    const unsubscribe = subscribeToRelease((release) => {
-      setLatestRelease(release);
+    let active = true;
+    void checkGitHubRelease().then((rel) => {
+      if (active && rel) setGithubRelease(rel);
     });
-    return () => unsubscribe();
+    const unsubscribe = subscribeToRelease((release) => {
+      setFirebaseRelease(release);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [handoffState]);
 
   // Dedicated Chrome Google Sign-In handoff screen when launched from Android APK
@@ -305,9 +314,13 @@ export const App: React.FC = () => {
   }
 
   const installedVersion = getInstalledVersion();
-  const hasNewRemoteRelease = Boolean(
-    latestRelease && compareSemver(latestRelease.version, installedVersion) > 0,
-  );
+  const latestRelease =
+    githubRelease && isReleaseNewer(githubRelease, installedVersion)
+      ? githubRelease
+      : firebaseRelease && isReleaseNewer(firebaseRelease, installedVersion)
+        ? firebaseRelease
+        : githubRelease ?? firebaseRelease;
+  const hasNewRemoteRelease = isReleaseNewer(latestRelease, installedVersion);
   const showUpdateBanner =
     (hasNewRemoteRelease &&
       (latestRelease?.forceUpdate || dismissedVersion !== latestRelease?.version)) ||
@@ -321,11 +334,17 @@ export const App: React.FC = () => {
   };
 
   const handleCheckUpdate = () => {
-    if (hasNewRemoteRelease || swNeedRefresh) {
-      setDismissedVersion(null);
-      return;
-    }
-    notify(`Uygulamanız güncel (v${installedVersion}).`, 'success');
+    notify('GitHub üzerinden güncellemeler kontrol ediliyor...');
+    void checkGitHubRelease().then((rel) => {
+      if (rel) setGithubRelease(rel);
+      const best = rel && isReleaseNewer(rel, installedVersion) ? rel : latestRelease;
+      if (isReleaseNewer(best, installedVersion) || swNeedRefresh) {
+        setDismissedVersion(null);
+        notify(`Yeni güncelleme bulundu: v${best?.version ?? 'yeni'}.`, 'success');
+      } else {
+        notify(`Uygulamanız güncel (v${installedVersion}).`, 'success');
+      }
+    });
   };
 
   const scheduleCloudSave = (file: OfficeFile, includeBinaryChunks = false) => {
@@ -661,7 +680,7 @@ export const App: React.FC = () => {
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white p-0.5 shadow-xs cursor-pointer"
             >
               <img
-                src="/pwa-192x192.png"
+                src="./pwa-192x192.png"
                 alt="ENDoffice"
                 className="h-full w-full object-contain"
               />
@@ -679,7 +698,7 @@ export const App: React.FC = () => {
           className="inline-flex items-center rounded-lg bg-white px-2 py-0.5 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <img
-            src="/endoffice-logo.png"
+            src="./endoffice-logo.png"
             alt="ENDoffice"
             className="h-8 w-auto object-contain"
           />

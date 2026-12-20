@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: build-android-apk-${{ github.ref }}
@@ -33,7 +35,11 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies and build web app
+      - name: Install dependencies and build web app for APK
+        env:
+          VITE_BASE: /
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           npm install --legacy-peer-deps
           npm run build
@@ -44,12 +50,64 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure native system bars, Open With/Share intents, and Chrome auth handoff
+      - name: Configure permanent signing, auto-increment versionCode, system bars, Open With, and auth handoff
         shell: bash
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          END_KEYSTORE_BASE64: ${{ secrets.END_KEYSTORE_BASE64 }}
         run: |
+          # Decode permanent PKCS12 keystore from GitHub Secrets (never committed to git)
+          if [ -n "$END_KEYSTORE_BASE64" ]; then
+            printf '%s' "$END_KEYSTORE_BASE64" | base64 -d > android/app/endoffice-release.p12
+            ls -lh android/app/endoffice-release.p12
+          fi
+
           python3 - << 'PYEOF'
           import os, re
 
+          run_num = os.environ.get("RUN_NUMBER", "1")
+          has_ks = os.path.exists("android/app/endoffice-release.p12")
+
+          # 1. Patch android/app/build.gradle: auto-increment versionCode/versionName + permanent release signing
+          gradle_path = "android/app/build.gradle"
+          if os.path.exists(gradle_path):
+              with open(gradle_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+              g = re.sub(r'versionCode\s+\d+', f'versionCode {run_num}', g)
+              g = re.sub(r'versionName\s+"[^"]+"', f'versionName "1.0.{run_num}"', g)
+              if has_ks and 'signingConfigs' not in g:
+                  # Patch buildTypes.release FIRST so regex does not match signingConfigs.release
+                  bt_match = re.search(r'buildTypes\s*\{', g)
+                  if bt_match:
+                      before_bt = g[:bt_match.start()]
+                      after_bt = g[bt_match.start():]
+                      after_bt = re.sub(
+                          r'(release\s*\{\s*\n)',
+                          r'\1            signingConfig signingConfigs.release\n',
+                          after_bt,
+                          count=1,
+                      )
+                      signing_block = "\n".join([
+                          "    signingConfigs {",
+                          "        release {",
+                          '            storeFile file("endoffice-release.p12")',
+                          '            storeType "PKCS12"',
+                          '            storePassword System.getenv("END_KEYSTORE_PASSWORD")',
+                          '            keyAlias System.getenv("END_KEY_ALIAS")',
+                          '            keyPassword System.getenv("END_KEY_PASSWORD")',
+                          "            enableV1Signing true",
+                          "            enableV2Signing true",
+                          "        }",
+                          "    }",
+                          "    ",
+                      ])
+                      g = before_bt + signing_block + after_bt
+                  else:
+                      raise SystemExit("ERROR: buildTypes block not found in android/app/build.gradle")
+              with open(gradle_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+
+          # 2. Patch styles.xml to prevent Android 15+ edge-to-edge overlap & white flash
           styles_path = "android/app/src/main/res/values/styles.xml"
           if os.path.exists(styles_path):
               with open(styles_path, "r", encoding="utf-8") as f:
@@ -75,6 +133,7 @@ jobs:
                       with open(styles_path, "w", encoding="utf-8") as f:
                           f.write(s)
 
+          # 3. Patch AndroidManifest.xml: adjustResize, endoffice://auth, Open With & Share intents
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           if os.path.exists(manifest_path):
               with open(manifest_path, "r", encoding="utf-8") as f:
@@ -93,7 +152,6 @@ jobs:
                 <data android:scheme="endoffice" android:host="auth" />
             </intent-filter>
 
-            <!-- Şununla aç (PDF & Office belgeleri - WhatsApp, Dosyalar, Gmail vb.) -->
             <intent-filter android:label="ENDoffice">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -139,7 +197,6 @@ jobs:
                 <data android:mimeType="application/oxps" />
             </intent-filter>
 
-            <!-- Bilinmeyen MIME / octet-stream ile gelen Office ve PDF uzantıları -->
             <intent-filter android:label="ENDoffice">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -183,7 +240,6 @@ jobs:
                 <data android:pathPattern=".*\\.endz" />
             </intent-filter>
 
-            <!-- Paylaş -> ENDoffice -->
             <intent-filter android:label="ENDoffice">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -420,7 +476,6 @@ jobs:
                   String action = intent.getAction();
                   Uri data = intent.getData();
 
-                  // 1. Auth deep-link callback
                   if (data != null && "endoffice".equals(data.getScheme()) && "auth".equals(data.getHost())) {
                       final String rawUrl = data.toString();
                       pendingAuthUrl = rawUrl;
@@ -428,7 +483,6 @@ jobs:
                       return;
                   }
 
-                  // 2. "Şununla aç" (ACTION_VIEW with content:// or file://)
                   if (Intent.ACTION_VIEW.equals(action) && data != null) {
                       String scheme = data.getScheme();
                       if ("content".equals(scheme) || "file".equals(scheme)) {
@@ -437,7 +491,6 @@ jobs:
                       return;
                   }
 
-                  // 3. "Paylaş -> ENDoffice" (ACTION_SEND)
                   if (Intent.ACTION_SEND.equals(action)) {
                       Uri streamUri;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -539,19 +592,51 @@ jobs:
           </resources>
           EOF
 
-      - name: Build installable Android APK
+      - name: Build permanently signed upgradeable Android APK
         working-directory: android
+        env:
+          END_KEYSTORE_PASSWORD: ${{ secrets.END_KEYSTORE_PASSWORD }}
+          END_KEY_ALIAS: ${{ secrets.END_KEY_ALIAS }}
+          END_KEY_PASSWORD: ${{ secrets.END_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk ../ENDoffice.apk
+          if [ ! -f "app/endoffice-release.p12" ]; then
+            echo "ERROR: Permanent keystore missing! Refusing to fall back to debug signing."
+            exit 1
+          fi
+          keytool -list -keystore app/endoffice-release.p12 -storetype PKCS12 -storepass:env END_KEYSTORE_PASSWORD -alias "$END_KEY_ALIAS" > /dev/null
+          echo "Permanent keystore verified."
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../ENDoffice.apk
           ls -lh ../ENDoffice.apk
+
+      - name: Remove temporary keystore from runner
+        if: always()
+        run: rm -f android/app/endoffice-release.p12
+
+      - name: Generate version.json metadata
+        shell: bash
+        run: |
+          cat > version.json << EOF
+          {
+            "version": "1.0.${{ github.run_number }}",
+            "versionCode": ${{ github.run_number }},
+            "buildNumber": ${{ github.run_number }},
+            "releaseNotes": "ENDoffice v1.0.${{ github.run_number }}: Kalıcı imza anahtarı ile üzerine güncellenebilir APK, ücretsiz GitHub güncelleme kontrolü ve ücretsiz GitHub Pages web adresi.",
+            "forceUpdate": false,
+            "apkUrl": "https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cat version.json
 
       - name: Upload APK as GitHub Actions Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ENDoffice-Android-APK
-          path: ENDoffice.apk
+          path: |
+            ENDoffice.apk
+            version.json
           retention-days: 30
 
       - name: Prepare Release metadata
@@ -560,19 +645,66 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="$GITHUB_REF_NAME"
-            TITLE="ENDoffice Android APK ($GITHUB_REF_NAME)"
+            TITLE="ENDoffice v$GITHUB_REF_NAME"
           else
             TAG="build-${GITHUB_RUN_NUMBER}"
-            TITLE="ENDoffice Android APK (Build ${GITHUB_RUN_NUMBER})"
+            TITLE="ENDoffice Android APK v1.0.${GITHUB_RUN_NUMBER} (Build ${GITHUB_RUN_NUMBER})"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish APK and version.json to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "${{ steps.release_meta.outputs.tag }}"
           name: "${{ steps.release_meta.outputs.title }}"
-          body: "ENDoffice Android APK (herkes doğrudan indirebilir). Yenilikler: Android 'Şununla aç' ve 'Paylaş' menüsünde PDF/Word/Excel/PowerPoint ve tüm Office dosyaları için ENDoffice desteği + Brave/Chrome mobil yönlendirme destekli Google girişi."
+          body: "ENDoffice Android APK v1.0.${{ github.run_number }} (kalıcı imza anahtarıyla imzalanmıştır — bu sürümden itibaren sonraki tüm güncellemeler eski uygulamayı kaldırmadan doğrudan üzerine kurulur)."
           make_latest: "true"
-          files: ENDoffice.apk
+          files: |
+            ENDoffice.apk
+            version.json
+
+  deploy-pages:
+    needs: build-apk
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build free GitHub Pages web app and version.json
+        env:
+          VITE_BASE: /Endoffice/
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          touch dist/.nojekyll
+          cat > dist/version.json << EOF
+          {
+            "version": "1.0.${{ github.run_number }}",
+            "versionCode": ${{ github.run_number }},
+            "buildNumber": ${{ github.run_number }},
+            "releaseNotes": "ENDoffice v1.0.${{ github.run_number }} hazır. Eski uygulamayı silmeden doğrudan üzerine güncelleyebilirsiniz.",
+            "forceUpdate": false,
+            "apkUrl": "https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

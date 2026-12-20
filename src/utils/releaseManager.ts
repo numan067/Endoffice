@@ -2,26 +2,36 @@ import { doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
 
 export const ADMIN_EMAIL = 'numan067@gmail.com';
-export const DEFAULT_APP_VERSION = '1.0.0';
+export const GITHUB_VERSION_URL = 'https://numan067.github.io/Endoffice/version.json';
+export const DEFAULT_APK_URL =
+  'https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk';
+
+export const BUILT_IN_VERSION = (import.meta.env.VITE_APP_VERSION || '1.0.0').trim();
+export const BUILT_IN_BUILD_NUMBER = Number(import.meta.env.VITE_APP_BUILD_NUMBER || '0') || 0;
+
 const VERSION_STORAGE_KEY = 'endoffice_installed_version_v1';
 const RELEASE_DOC_PATH = 'app_config/release';
 
 export interface AppReleaseInfo {
   version: string;
+  buildNumber?: number;
   releaseNotes: string;
   forceUpdate: boolean;
   apkUrl?: string;
   publishedAtIso?: string;
+  source?: 'github' | 'firebase';
 }
 
 export function getInstalledVersion(): string {
   try {
     const saved = localStorage.getItem(VERSION_STORAGE_KEY);
-    if (saved && /^\d+\.\d+\.\d+$/.test(saved)) return saved;
+    if (saved && /^\d+\.\d+\.\d+$/.test(saved)) {
+      return compareSemver(BUILT_IN_VERSION, saved) >= 0 ? BUILT_IN_VERSION : saved;
+    }
   } catch {
     // Ignore storage errors
   }
-  return DEFAULT_APP_VERSION;
+  return BUILT_IN_VERSION;
 }
 
 export function setInstalledVersion(version: string): void {
@@ -49,6 +59,70 @@ export function suggestNextPatchVersion(current: string): string {
   return `${parts[0] ?? 1}.${parts[1] ?? 0}.${(parts[2] ?? 0) + 1}`;
 }
 
+export function isReleaseNewer(
+  remote: AppReleaseInfo | null,
+  installedVersion = getInstalledVersion(),
+  installedBuild = BUILT_IN_BUILD_NUMBER,
+): boolean {
+  if (!remote) return false;
+  if (
+    installedBuild > 0 &&
+    typeof remote.buildNumber === 'number' &&
+    remote.buildNumber > 0
+  ) {
+    return remote.buildNumber > installedBuild;
+  }
+  return compareSemver(remote.version, installedVersion) > 0;
+}
+
+/**
+ * Checks free GitHub Pages `version.json` for a newer ENDoffice release/APK.
+ * Zero Google Cloud billing, zero API rate limits, zero login required.
+ */
+export async function checkGitHubRelease(): Promise<AppReleaseInfo | null> {
+  try {
+    const res = await fetch(`${GITHUB_VERSION_URL}?t=${Date.now()}`, {
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<{
+      version: string;
+      buildNumber: number;
+      versionCode: number;
+      releaseNotes: string;
+      forceUpdate: boolean;
+      apkUrl: string;
+      publishedAt: string;
+    }>;
+    if (typeof data.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(data.version)) {
+      return null;
+    }
+    const buildNumber =
+      typeof data.buildNumber === 'number'
+        ? data.buildNumber
+        : typeof data.versionCode === 'number'
+          ? data.versionCode
+          : undefined;
+    return {
+      version: data.version,
+      buildNumber,
+      releaseNotes:
+        typeof data.releaseNotes === 'string' && data.releaseNotes.trim()
+          ? data.releaseNotes.trim()
+          : 'Yeni ENDoffice güncellemesi hazır. Eski uygulamayı silmeden doğrudan üzerine güncelleyebilirsiniz.',
+      forceUpdate: Boolean(data.forceUpdate),
+      apkUrl:
+        typeof data.apkUrl === 'string' && data.apkUrl.startsWith('https://')
+          ? data.apkUrl
+          : DEFAULT_APK_URL,
+      publishedAtIso: typeof data.publishedAt === 'string' ? data.publishedAt : undefined,
+      source: 'github',
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function subscribeToRelease(
   onRelease: (release: AppReleaseInfo | null) => void,
 ): () => void {
@@ -70,8 +144,12 @@ export function subscribeToRelease(
         version: data.version,
         releaseNotes: typeof data.releaseNotes === 'string' ? data.releaseNotes : '',
         forceUpdate: Boolean(data.forceUpdate),
-        apkUrl: typeof data.apkUrl === 'string' && data.apkUrl.trim() ? data.apkUrl.trim() : undefined,
+        apkUrl:
+          typeof data.apkUrl === 'string' && data.apkUrl.trim()
+            ? data.apkUrl.trim()
+            : DEFAULT_APK_URL,
         publishedAtIso: ts?.toDate ? ts.toDate().toISOString() : undefined,
+        source: 'firebase',
       });
     },
     (error) => {
@@ -102,12 +180,8 @@ export async function publishRelease(input: {
     releaseNotes,
     forceUpdate: Boolean(input.forceUpdate),
     publishedAt: serverTimestamp(),
+    apkUrl: apkUrl || '',
   };
-  if (apkUrl) {
-    payload.apkUrl = apkUrl;
-  } else {
-    payload.apkUrl = '';
-  }
 
   try {
     await setDoc(ref, payload);
@@ -124,7 +198,6 @@ export async function applyInAppUpdate(
     setInstalledVersion(targetVersion);
   }
 
-  // Clear cached app shell/assets safely without touching localStorage or IndexedDB user files
   if (typeof caches !== 'undefined') {
     try {
       const keys = await caches.keys();
