@@ -1,0 +1,192 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private ENDoffice user workspace profile without sensitive PII fields.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated user UID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name from Google account."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional avatar URL from Google account."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "CloudFile": {
+      "title": "CloudFile",
+      "description": "Compressed ENDoffice file record stored in the user's private cloud workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "File display title."
+        },
+        "fileType": {
+          "type": "string",
+          "enum": ["doc", "sheet", "slide", "note", "pdf", "office"],
+          "description": "ENDoffice module type."
+        },
+        "ext": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Original lowercase file extension without dot."
+        },
+        "compressedPayload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 850000,
+          "description": "Gzip/Deflate-9 base64 compressed file content JSON."
+        },
+        "originalBytes": {
+          "type": "integer",
+          "description": "Original uncompressed payload byte size."
+        },
+        "compressedBytes": {
+          "type": "integer",
+          "description": "Compressed payload byte size."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of binary chunks in the chunks subcollection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "fileType",
+        "ext",
+        "compressedPayload",
+        "originalBytes",
+        "compressedBytes",
+        "chunkCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FileChunk": {
+      "title": "FileChunk",
+      "description": "Single compressed base64 chunk of a PDF or binary Office file.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk index."
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 650000,
+          "description": "Compressed base64 chunk string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        }
+      },
+      "required": ["ownerId", "index", "data", "createdAt"]
+    },
+    "AppRelease": {
+      "title": "AppRelease",
+      "description": "Public non-PII release metadata used for real-time in-app update notifications.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "description": "Semantic version string (e.g. 1.0.1)."
+        },
+        "releaseNotes": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Short summary of changes shown in the update banner."
+        },
+        "forceUpdate": {
+          "type": "boolean",
+          "description": "Whether users can dismiss the update notice."
+        },
+        "apkUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional HTTPS URL for downloading a newer Android APK build."
+        },
+        "publishedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the update was published."
+        }
+      },
+      "required": ["version", "releaseNotes", "forceUpdate", "publishedAt"]
+    }
+  },
+  "firestore": {
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppRelease" },
+      "description": "Singleton app release configuration doc (configId = release)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user's private workspace profile."
+    },
+    "/users/{userId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/CloudFile" },
+      "description": "User's compressed ENDoffice documents, spreadsheets, presentations, notes, PDFs, and Office file metadata."
+    },
+    "/users/{userId}/files/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/FileChunk" },
+      "description": "Compressed binary chunks for PDF and legacy Office files belonging to the parent file."
+    }
+  }
+}

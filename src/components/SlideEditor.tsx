@@ -408,7 +408,7 @@ export const SlideEditor: React.FC<SlideEditorProps> = ({ file, onChange, onBack
   }
 
   return (
-    <div className="flex h-[calc(100vh-57px)] flex-col bg-slate-100/80 dark:bg-slate-950">
+    <div className="flex h-[calc(100vh-57px)] flex-col bg-slate-100/80 dark:bg-slate-950 pb-16 md:pb-0">
       {/* Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5">
         <div className="flex items-center gap-2 min-w-0 flex-1">

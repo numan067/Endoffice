@@ -19,6 +19,7 @@ import {
   formatCellValue,
   sheetToCsv,
 } from '../utils/formula';
+import { exportSheetToXlsx, importAnyOfficeFile } from '../utils/officeParsers';
 
 interface SheetEditorProps {
   file: OfficeFile;
@@ -59,10 +60,88 @@ export const SheetEditor: React.FC<SheetEditorProps> = ({
   }, [activeId, activeCell.raw, editing]);
 
   const persistSheet = (nextSheet: SheetData, nextTitle = title) => {
-    setSheet(nextSheet);
+    const names =
+      nextSheet.sheetNames && nextSheet.sheetNames.length > 0
+        ? nextSheet.sheetNames
+        : ['Sayfa1'];
+    const activeIdx = nextSheet.activeSheetIndex ?? 0;
+    const activeName = names[activeIdx] ?? names[0];
+    const synced: SheetData = {
+      ...nextSheet,
+      sheetNames: names,
+      activeSheetIndex: activeIdx,
+      allSheets: {
+        ...(nextSheet.allSheets ?? {}),
+        [activeName]: nextSheet.cells,
+      },
+    };
+    setSheet(synced);
     onChange({
       ...file,
       title: nextTitle,
+      updatedAt: new Date().toISOString(),
+      sheet: synced,
+    });
+  };
+
+  const switchSheet = (index: number) => {
+    const names = sheet.sheetNames && sheet.sheetNames.length > 0 ? sheet.sheetNames : ['Sayfa1'];
+    const currIdx = sheet.activeSheetIndex ?? 0;
+    if (index === currIdx || index < 0 || index >= names.length) return;
+    const currName = names[currIdx] ?? names[0];
+    const updatedAll = {
+      ...(sheet.allSheets ?? {}),
+      [currName]: sheet.cells,
+    };
+    const nextName = names[index];
+    const nextCells = updatedAll[nextName] ?? {};
+    const nextSheet: SheetData = {
+      ...sheet,
+      sheetNames: names,
+      activeSheetIndex: index,
+      allSheets: updatedAll,
+      cells: nextCells,
+    };
+    setSelected({ row: 0, col: 0 });
+    setEditing(false);
+    setSheet(nextSheet);
+    onChange({
+      ...file,
+      title,
+      updatedAt: new Date().toISOString(),
+      sheet: nextSheet,
+    });
+  };
+
+  const addNewSheetTab = () => {
+    const names = sheet.sheetNames && sheet.sheetNames.length > 0 ? sheet.sheetNames : ['Sayfa1'];
+    const currIdx = sheet.activeSheetIndex ?? 0;
+    const currName = names[currIdx] ?? names[0];
+    let n = names.length + 1;
+    let newName = `Sayfa${n}`;
+    while (names.includes(newName)) {
+      n += 1;
+      newName = `Sayfa${n}`;
+    }
+    const nextNames = [...names, newName];
+    const nextAll = {
+      ...(sheet.allSheets ?? {}),
+      [currName]: sheet.cells,
+      [newName]: {},
+    };
+    const nextSheet: SheetData = {
+      ...sheet,
+      sheetNames: nextNames,
+      activeSheetIndex: nextNames.length - 1,
+      allSheets: nextAll,
+      cells: {},
+    };
+    setSelected({ row: 0, col: 0 });
+    setEditing(false);
+    setSheet(nextSheet);
+    onChange({
+      ...file,
+      title,
       updatedAt: new Date().toISOString(),
       sheet: nextSheet,
     });
@@ -103,7 +182,21 @@ export const SheetEditor: React.FC<SheetEditorProps> = ({
     onNotify('Tablo CSV olarak indirildi.', 'success');
   };
 
-  const handleImportCsv = (selectedFile: File) => {
+  const handleImportCsv = async (selectedFile: File) => {
+    const ext = selectedFile.name.split('.').pop()?.toLowerCase() ?? '';
+    if (ext === 'xlsx' || ext === 'xls' || ext === 'xlsm' || ext === 'xlsb') {
+      try {
+        const parsed = await importAnyOfficeFile(selectedFile);
+        if (parsed.sheet) {
+          persistSheet(parsed.sheet);
+          onNotify('Excel çalışma kitabı tabloya aktarıldı.', 'success');
+          return;
+        }
+      } catch {
+        onNotify('Excel dosyası okunamadı.', 'error');
+        return;
+      }
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const content = String(reader.result ?? '');
@@ -112,6 +205,11 @@ export const SheetEditor: React.FC<SheetEditorProps> = ({
       onNotify('CSV verileri tabloya aktarıldı.', 'success');
     };
     reader.readAsText(selectedFile, 'utf-8');
+  };
+
+  const handleExportXlsx = () => {
+    exportSheetToXlsx(title, sheet);
+    onNotify('Tablo Excel (.xlsx) olarak indirildi.', 'success');
   };
 
   const activeEvaluated = useMemo(
@@ -136,7 +234,7 @@ export const SheetEditor: React.FC<SheetEditorProps> = ({
     }`;
 
   return (
-    <div className="flex h-[calc(100vh-57px)] flex-col bg-slate-50 dark:bg-slate-950">
+    <div className="flex h-[calc(100vh-57px)] flex-col bg-slate-50 dark:bg-slate-950 pb-14 md:pb-0">
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5">
         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -163,33 +261,41 @@ export const SheetEditor: React.FC<SheetEditorProps> = ({
           />
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <input
             ref={csvInputRef}
             type="file"
-            accept=".csv,.txt"
+            accept=".xlsx,.xls,.xlsm,.xlsb,.xltx,.xlt,.csv,.txt"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
-              if (f) handleImportCsv(f);
+              if (f) void handleImportCsv(f);
               e.target.value = '';
             }}
           />
           <button
             type="button"
             onClick={() => csvInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
           >
             <Upload className="h-3.5 w-3.5" />
-            CSV Yükle
+            <span className="hidden sm:inline">Yükle</span>
           </button>
           <button
             type="button"
             onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            CSV
+          </button>
+          <button
+            type="button"
+            onClick={handleExportXlsx}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 transition-colors whitespace-nowrap cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
-            CSV İndir
+            XLSX
           </button>
         </div>
       </div>
@@ -424,6 +530,37 @@ export const SheetEditor: React.FC<SheetEditorProps> = ({
             ))}
           </tbody>
         </table>
+      </div>
+
+      {/* Multi-Sheet Bottom Bar */}
+      <div className="flex items-center gap-1 overflow-x-auto border-t border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 px-3 py-1.5 shrink-0">
+        {(sheet.sheetNames && sheet.sheetNames.length > 0 ? sheet.sheetNames : ['Sayfa1']).map(
+          (name, idx) => {
+            const active = (sheet.activeSheetIndex ?? 0) === idx;
+            return (
+              <button
+                key={`${name}_${idx}`}
+                type="button"
+                onClick={() => switchSheet(idx)}
+                className={`rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                  active
+                    ? 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
+                }`}
+              >
+                {name}
+              </button>
+            );
+          },
+        )}
+        <button
+          type="button"
+          onClick={addNewSheetTab}
+          title="Yeni sayfa ekle"
+          className="ml-1 inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+        >
+          <Plus className="h-4 w-4" />
+        </button>
       </div>
     </div>
   );

@@ -1,0 +1,214 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'numan067@gmail.com';
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudFile(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.fileType is string
+        && data.fileType in ['doc', 'sheet', 'slide', 'note', 'pdf', 'office']
+        && data.ext is string
+        && data.ext.size() <= 16
+        && data.compressedPayload is string
+        && data.compressedPayload.size() >= 1
+        && data.compressedPayload.size() <= 850000
+        && data.originalBytes is int
+        && data.originalBytes >= 0
+        && data.originalBytes <= 50000000
+        && data.compressedBytes is int
+        && data.compressedBytes >= 0
+        && data.compressedBytes <= 850000
+        && data.chunkCount is int
+        && data.chunkCount >= 0
+        && data.chunkCount <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFileChunk(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.index is int
+        && data.index >= 0
+        && data.index < 20
+        && data.data is string
+        && data.data.size() >= 1
+        && data.data.size() <= 650000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAppRelease(data) {
+      return data.version is string
+        && data.version.size() >= 1
+        && data.version.size() <= 32
+        && data.version.matches('^[0-9]+\\.[0-9]+\\.[0-9]+$')
+        && data.releaseNotes is string
+        && data.releaseNotes.size() <= 1000
+        && data.forceUpdate is bool
+        && (!('apkUrl' in data) || (
+          data.apkUrl is string
+          && data.apkUrl.size() <= 500
+          && (data.apkUrl == '' || data.apkUrl.matches('^https://.*'))
+        ))
+        && data.publishedAt is timestamp;
+    }
+
+    function parentFileOwnedBy(userId, fileId) {
+      let parentPath = /databases/$(database)/documents/users/$(userId)/files/$(fileId);
+      return exists(parentPath) && get(parentPath).data.ownerId == userId;
+    }
+
+    // --- Public App Release Config (No PII) ---
+    match /app_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'release';
+      allow list: if false;
+      allow create: if isAdmin()
+        && isValidId(configId)
+        && configId == 'release'
+        && incoming().keys().hasAll(['version', 'releaseNotes', 'forceUpdate', 'publishedAt'])
+        && incoming().keys().hasOnly(['version', 'releaseNotes', 'forceUpdate', 'apkUrl', 'publishedAt'])
+        && isValidAppRelease(incoming())
+        && incoming().publishedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && configId == 'release'
+        && isValidAppRelease(incoming())
+        && incoming().publishedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['version', 'releaseNotes', 'forceUpdate', 'apkUrl', 'publishedAt']);
+      allow delete: if isAdmin() && isValidId(configId) && configId == 'release';
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['ownerId', 'displayName', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /files/{fileId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(fileId)
+          && incoming().keys().hasAll([
+            'ownerId', 'title', 'fileType', 'ext', 'compressedPayload',
+            'originalBytes', 'compressedBytes', 'chunkCount', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'title', 'fileType', 'ext', 'compressedPayload',
+            'originalBytes', 'compressedBytes', 'chunkCount', 'createdAt', 'updatedAt'
+          ])
+          && isValidCloudFile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(fileId)
+          && isValidCloudFile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().fileType == existing().fileType
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'ext', 'compressedPayload', 'originalBytes', 'compressedBytes', 'chunkCount', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+
+        match /chunks/{chunkId} {
+          allow get: if isOwner(userId) && isValidId(userId) && isValidId(fileId) && isValidId(chunkId)
+            && parentFileOwnedBy(userId, fileId);
+          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(fileId)
+            && isValidId(chunkId)
+            && incoming().keys().hasAll(['ownerId', 'index', 'data', 'createdAt'])
+            && incoming().keys().hasOnly(['ownerId', 'index', 'data', 'createdAt'])
+            && isValidFileChunk(incoming(), userId)
+            && incoming().createdAt == request.time
+            && parentFileOwnedBy(userId, fileId);
+          allow update: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(fileId)
+            && isValidId(chunkId)
+            && isValidFileChunk(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().index == existing().index
+            && incoming().diff(existing()).affectedKeys().hasOnly(['data'])
+            && parentFileOwnedBy(userId, fileId);
+          allow delete: if isOwner(userId) && isValidId(userId) && isValidId(fileId) && isValidId(chunkId)
+            && parentFileOwnedBy(userId, fileId);
+        }
+      }
+    }
+  }
+}
