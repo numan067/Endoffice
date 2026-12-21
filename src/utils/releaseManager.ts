@@ -1,5 +1,5 @@
 import { doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from '../firebase';
+import { OperationType, db, handleFirestoreError, isFirestoreOfflineError } from '../firebase';
 
 export const ADMIN_EMAIL = 'numan067@gmail.com';
 export const GITHUB_VERSION_URL = 'https://numan067.github.io/Endoffice/version.json';
@@ -188,6 +188,7 @@ export function subscribeToRelease(
       });
     },
     (error) => {
+      if (isFirestoreOfflineError(error)) return;
       handleFirestoreError(error, OperationType.GET, RELEASE_DOC_PATH);
     },
   );

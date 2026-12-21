@@ -1347,3 +1347,59 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-firebase:
+    needs: build-apk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Firebase Hosting secret availability
+        id: check_fb
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_fb.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        if: steps.check_fb.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build web app for endofficetr.web.app
+        if: steps.check_fb.outputs.enabled == 'true'
+        env:
+          VITE_BASE: /
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          cat > dist/version.json << EOF
+          {
+            "version": "1.0.${{ github.run_number }}",
+            "versionCode": ${{ github.run_number }},
+            "buildNumber": ${{ github.run_number }},
+            "releaseNotes": "ENDoffice v1.0.${{ github.run_number }} hazır. Eski uygulamayı silmeden doğrudan üzerine güncelleyebilirsiniz.",
+            "forceUpdate": false,
+            "apkUrl": "https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Deploy to Firebase Hosting (endofficetr.web.app)
+        if: steps.check_fb.outputs.enabled == 'true'
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          channelId: live
+          projectId: endofficetr
+

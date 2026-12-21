@@ -8,7 +8,7 @@ import {
 } from '../utils/nativeAuth';
 
 const FIREBASE_AUTH_SETTINGS_URL =
-  'https://console.firebase.google.com/u/1/project/gen-lang-client-0743859745/authentication/settings';
+  'https://console.firebase.google.com/u/1/project/endofficetr/authentication/settings';
 
 interface WebAuthHandoffProps {
   state: string;
@@ -150,7 +150,7 @@ export const WebAuthHandoff: React.FC<WebAuthHandoffProps> = ({ state }) => {
               <div className="mt-3 space-y-2">
                 <p className="text-[11px] leading-relaxed text-slate-300">
                   Bu tek seferlik ücretsiz ayar Firebase hesabınızdaki{' '}
-                  <strong className="text-white">gen-lang-client-0743859745</strong> projesinde
+                  <strong className="text-white">endofficetr</strong> projesinde
                   yapılmalıdır (kart gerekmez):
                 </p>
                 <div className="flex items-center gap-2">

@@ -11,7 +11,7 @@ import { auth, googleProvider } from '../firebase';
 const AUTH_STATE_KEY = 'endoffice_auth_state_v1';
 const HANDOFF_STATE_KEY = 'endoffice_handoff_state_v1';
 
-export const LIVE_WEB_URL = 'https://numan067.github.io/Endoffice';
+export const LIVE_WEB_URL = 'https://endofficetr.web.app';
 export const APK_DOWNLOAD_URL =
   'https://github.com/numan067/Endoffice/releases/latest/download/ENDoffice.apk';
 
@@ -122,7 +122,10 @@ export function getAuthErrorMessage(err: unknown): string {
     return 'İnternet bağlantısı yok. Bağlantınızı kontrol edin.';
   }
   if (code === 'auth/unauthorized-domain') {
-    return `Firebase gen-lang-client-0743859745 → Authentication → Settings → Authorized domains listesine ${host} ekleyin (ücretsiz).`;
+    return `Firebase endofficetr → Authentication → Settings → Authorized domains listesine ${host} ekleyin (ücretsiz).`;
+  }
+  if (code === 'auth/configuration-not-found') {
+    return 'Firebase endofficetr projesinde Authentication → Sign-in method → Google henüz açılmamış.';
   }
   if (code === 'auth/operation-not-supported-in-this-environment' || code === 'auth/web-storage-unsupported') {
     return 'Bu tarayıcı ayarı giriş penceresini engelliyor. Lütfen Chrome/Brave ile tekrar deneyin.';

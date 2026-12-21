@@ -13,7 +13,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { OfficeFile } from '../types';
-import { OperationType, db, handleFirestoreError } from '../firebase';
+import { OperationType, db, handleFirestoreError, isFirestoreOfflineError } from '../firebase';
 import { loadBlob, saveBlob } from './blobStore';
 import {
   compressBytes,
@@ -63,6 +63,10 @@ export async function ensureUserProfile(user: User): Promise<void> {
   );
   const photoUrl = user.photoURL ? user.photoURL.slice(0, 500) : undefined;
 
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return;
+  }
+
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -84,6 +88,7 @@ export async function ensureUserProfile(user: User): Promise<void> {
       await updateDoc(ref, updatePayload);
     }
   } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -235,6 +240,9 @@ export async function loadCloudFiles(userId: string): Promise<CloudSyncSummary> 
 
     return { files, totalOriginalBytes, totalCompressedBytes };
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return { files: [], totalOriginalBytes: 0, totalCompressedBytes: 0 };
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -268,6 +276,7 @@ export async function ensureCloudBlobCached(
     await saveBlob(blobKey, bufferCopy.buffer);
     return true;
   } catch (error) {
+    if (isFirestoreOfflineError(error)) return false;
     handleFirestoreError(error, OperationType.LIST, chunksPath);
   }
 }
